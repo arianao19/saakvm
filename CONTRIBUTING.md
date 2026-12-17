@@ -39,5 +39,5 @@ measurements when the change is about speed or size.
 ## Releases
 
 Maintainers only. Move the Unreleased entries in `CHANGELOG.md` under the new version and
-date, set `SAAKVM_VERSION` in `src/core.c`, merge, then push a signed tag `vX.Y.Z`. The release
+date, set `SAAKVM_VERSION` in `src/core.c`, merge, then push an annotated tag `vX.Y.Z`. The release
 workflow checks the tag against the source, builds the packages and publishes the release.
