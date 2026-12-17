@@ -306,7 +306,10 @@ static Event translate(Grab *g, XEvent *x)
             g->ref_y = x->xmotion.y_root;
             if (!dx && !dy)
                 return (Event){0};  /* our own warp back to the centre */
-            if (!g->warp) {
+            /* Recentre only once the pointer has wandered half way to the nearest edge: a warp
+             * per event doubles the X traffic, and no single event moves that far. */
+            int slack = (g->centre_x < g->centre_y ? g->centre_x : g->centre_y) / 2;
+            if (!g->warp && (abs(g->ref_x - g->centre_x) > slack || abs(g->ref_y - g->centre_y) > slack)) {
                 g->warp = NextRequest(g->display);
                 XWarpPointer(g->display, None, g->root, 0, 0, 0, 0, g->centre_x, g->centre_y);
             }
