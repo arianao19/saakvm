@@ -6,8 +6,8 @@ then push it back. It covers the core of what Synergy, Barrier, Input Leap and D
 in one C program that needs only the platform's own input and window libraries.
 
 - One single-threaded C program per machine. The X11 backend forks a helper only to own the
-  clipboard. With 200 clients connected over loopback on one host, the server used about
-  3 MB of memory.
+  clipboard. A Linux server with 200 clients on two other machines, one wired and one on
+  Wi-Fi, used about 3 MB of memory and 0.3 s of CPU per idle minute.
 - Input goes over TCP with `TCP_NODELAY` as 28-byte encrypted records, one write per event.
 - Every network connection is authenticated and encrypted: a shared 32-byte key, an X25519
   handshake and XChaCha20-Poly1305 records ([Monocypher](https://monocypher.org)).
@@ -114,8 +114,11 @@ docs/       manual page, protocol
 
 - Text clipboard only (UTF-8, up to 256 KB). No file transfer.
 - Not tested yet: Windows on ARM64, monitors with mixed DPI, the real GNOME consent dialog
-  for the InputCapture portal, more than two clients on separate machines, lossy or
-  high-latency networks, sleep and wake, and keyboard layouts other than US.
+  for the InputCapture portal, networks with packet loss, links slower than a home VPN,
+  sleep and wake, and keyboard layouts other than US.
+- Wi-Fi adds latency spikes. Measured from the server's input to the client's pointer moving,
+  a wired client answered in about 1 ms (1.5 ms at the 99th percentile), a Wi-Fi client in
+  about 5 ms (20 to 35 ms at the 99th percentile). Use a cable where that matters.
 - On a Wayland server that uses the InputCapture portal, F8 works only while the pointer is
   on a client. Push the pointer across an edge to leave the server.
 - Kernel input on Linux cannot see the desktop size. Set `SAAKVM_SCREEN=WIDTHxHEIGHT` when the
