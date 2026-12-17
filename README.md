@@ -6,13 +6,15 @@ then push it back. It covers the core of what Synergy, Barrier, Input Leap and D
 in one C program that needs only the platform's own input and window libraries.
 
 - One single-threaded C program per machine. The X11 backend forks a helper only to own the
-  clipboard. In a test with 200 clients on one host, the server used about 3 MB of memory.
+  clipboard. With 200 clients connected over loopback on one host, the server used about
+  3 MB of memory.
 - Input goes over TCP with `TCP_NODELAY` as 28-byte encrypted records, one write per event.
 - Every network connection is authenticated and encrypted: a shared 32-byte key, an X25519
   handshake and XChaCha20-Poly1305 records ([Monocypher](https://monocypher.org)).
-- Runs on Windows XP to 11 (x86 and x64; ARM64 builds but is untested), Mac OS X 10.6 to
-  current macOS (Intel and Apple silicon), Linux on X11, Wayland or the console, FreeBSD and
-  OpenBSD.
+- Backends for Windows (x86, x64, ARM64), macOS (Intel and Apple silicon), Linux on X11,
+  Wayland or the console, FreeBSD and OpenBSD. Tested on Windows XP SP3 and 11, Mac OS X
+  10.6.8 and macOS 27, FreeBSD 13 and 15, OpenBSD 8.0, and Debian Linux under Xvfb and a
+  headless GNOME compositor. Other versions are untested.
 - One `name = value` configuration file, read and written by the command line and the GUIs
   through the same code.
 
@@ -77,7 +79,7 @@ core. See [saakvm(1)](docs/saakvm.1) for every option.
 | Windows | Nothing. To control windows of elevated programs, run the client elevated too. |
 | X11 | Nothing. |
 | Linux, kernel input | Membership of the `input` group and write access to `/dev/uinput`. |
-| Wayland without kernel input | libei, liboeffis and libdbus at run time. The desktop asks once per start (RemoteDesktop portal on clients, InputCapture portal on servers). Tested with GNOME 48. |
+| Wayland without kernel input | libei, liboeffis and libdbus at run time. The desktop asks once per start (RemoteDesktop portal on clients, InputCapture portal on servers). Tested with headless Mutter 48 and a stand-in portal. |
 
 Clipboard sharing on Wayland uses `wl-copy` and `wl-paste` from wl-clipboard.
 
@@ -92,8 +94,8 @@ Clients release every held key and button when the stream stalls for one second,
 session after five. They reconnect on their own. A client that stops reading is disconnected
 rather than allowed to block the server.
 
-The core (`core.c`, `config.c`, `net.c`, `wire.c`, `keymap.c`) uses only POSIX.1-2008 and
-Winsock. Input and windows are not in POSIX, so each platform's capture and injection live in
+The core (`core.c`, `config.c`, `net.c`, `wire.c`, `keymap.c`) uses POSIX.1-2008, and on
+Windows Winsock and a few Win32 calls. Input and windows are not in POSIX, so each platform's capture and injection live in
 one backend file behind `src/plat.h`, and the GUIs are separate programs that run the core.
 
 ## Layout
@@ -110,8 +112,9 @@ docs/       manual page, protocol
 ## Limits
 
 - Text clipboard only (UTF-8, up to 256 KB). No file transfer.
-- Not tested yet: Windows on ARM64, monitors with mixed DPI, and the real GNOME consent
-  dialog for the InputCapture portal (the tests use a stand-in portal).
+- Not tested yet: Windows on ARM64, monitors with mixed DPI, the real GNOME consent dialog
+  for the InputCapture portal, more than two clients on separate machines, lossy or
+  high-latency networks, sleep and wake, and keyboard layouts other than US.
 - On a Wayland server that uses the InputCapture portal, F8 works only while the pointer is
   on a client. Push the pointer across an edge to leave the server.
 - Kernel input on Linux cannot see the desktop size. Set `SAAKVM_SCREEN=WIDTHxHEIGHT` when the
