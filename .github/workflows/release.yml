@@ -1,0 +1,74 @@
+name: release
+# A pushed tag vX.Y.Z builds the Windows and macOS packages and publishes a GitHub release with
+# checksums and build provenance. Run it by hand to build the packages without publishing.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-mingw-w64
+      - run: make win32 win64 gui-win32 gui-win64
+      - run: |
+          d=saakvm-$GITHUB_REF_NAME-windows
+          mkdir $d
+          cp saakvm32.exe saakvm64.exe saakvm-gui32.exe saakvm-gui64.exe LICENSE README.md CHANGELOG.md $d/
+          zip -r $d.zip $d
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows
+          path: '*.zip'
+
+  macos:
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '11.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: make CPPFLAGS='-arch arm64 -arch x86_64' app
+      - run: |
+          d=saakvm-$GITHUB_REF_NAME-macos
+          mkdir $d
+          cp -R Saakvm.app LICENSE README.md CHANGELOG.md docs/saakvm.1 $d/
+          ditto -c -k --keepParent $d $d.zip
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos
+          path: '*.zip'
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [windows, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Check the tag matches the version in the source
+        run: grep -q "SAAKVM_VERSION \"${GITHUB_REF_NAME#v}\"" src/core.c
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: out
+          merge-multiple: true
+      - run: cd out && sha256sum *.zip > SHA256SUMS
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/*.zip
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=${GITHUB_REF_NAME#v}
+          awk -v v="$v" '/^## \[/ { on = index($0, "[" v "]") > 0; next } /^\[.*\]: / { on = 0 } on' CHANGELOG.md > notes.md
+          case $v in 0.*) pre=--prerelease ;; *) pre= ;; esac
+          gh release create "$GITHUB_REF_NAME" out/* --verify-tag --title "Saakvm $v" --notes-file notes.md $pre

@@ -18,6 +18,14 @@ in one C program that needs only the platform's own input and window libraries.
 - One `name = value` configuration file, read and written by the command line and the GUIs
   through the same code.
 
+## Download
+
+[Releases](https://github.com/arianao19/saakvm/releases) carry Windows and macOS packages
+built by CI, with `SHA256SUMS` and build provenance (`gh attestation verify FILE -R
+arianao19/saakvm`). They are not code-signed: Windows SmartScreen warns on first start, and on
+macOS run `xattr -dr com.apple.quarantine Saakvm.app` once. On Linux and the BSDs, build from
+source.
+
 ## Build
 
 The core needs a C99 compiler and `make`. Each platform builds one backend:
