@@ -13,7 +13,6 @@ in one C program that needs only the platform's own input and window libraries.
 - Runs on Windows XP to 11 (x86 and x64; ARM64 builds but is untested), Mac OS X 10.6 to
   current macOS (Intel and Apple silicon), Linux on X11, Wayland or the console, FreeBSD and
   OpenBSD.
-- One server and up to 1024 clients on a grid around it. Tested with 200.
 - One `name = value` configuration file, read and written by the command line and the GUIs
   through the same code.
 
