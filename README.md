@@ -3,20 +3,19 @@
 Saakvm shares one keyboard and mouse across computers on a network. Push the pointer off
 the edge of your screen and it appears on the next machine; type, click, and copy text there,
 then push it back. It covers the core of what Synergy, Barrier, Input Leap and Deskflow do,
-in one small C program that needs only the platform's own input and window libraries.
+in one C program that needs only the platform's own input and window libraries.
 
-- **Small.** One process, one thread. About 130 KB stripped on Linux. A server with 200 clients
-  uses about 3 MB of memory.
-- **Fast.** Input crosses the network as 28-byte encrypted records, one write each, with
-  `TCP_NODELAY`.
-- **Encrypted and authenticated.** A shared 32-byte key, an X25519 handshake, and
-  XChaCha20-Poly1305 records ([Monocypher](https://monocypher.org)). There is no unauthenticated
-  mode.
-- **Portable.** Windows XP to 11 (x86, x64; ARM64 builds but is untested), Mac OS X 10.6 to current macOS (Intel and
-  Apple silicon), Linux on X11, Wayland or the console, FreeBSD and OpenBSD.
-- **Many screens.** One server and up to 1024 clients, placed on a grid around the server.
-- **Plain configuration.** One `name = value` file. The command line and the GUIs read and
-  write the same file through the same code.
+- One single-threaded C program per machine. The X11 backend forks a helper only to own the
+  clipboard. In a test with 200 clients on one host, the server used about 3 MB of memory.
+- Input goes over TCP with `TCP_NODELAY` as 28-byte encrypted records, one write per event.
+- Every network connection is authenticated and encrypted: a shared 32-byte key, an X25519
+  handshake and XChaCha20-Poly1305 records ([Monocypher](https://monocypher.org)).
+- Runs on Windows XP to 11 (x86 and x64; ARM64 builds but is untested), Mac OS X 10.6 to
+  current macOS (Intel and Apple silicon), Linux on X11, Wayland or the console, FreeBSD and
+  OpenBSD.
+- One server and up to 1024 clients on a grid around it. Tested with 200.
+- One `name = value` configuration file, read and written by the command line and the GUIs
+  through the same code.
 
 ## Build
 
