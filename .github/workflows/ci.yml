@@ -13,6 +13,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libx11-dev libxtst-dev libxext-dev libxi-dev \
             libwayland-dev libxkbcommon-dev libei-dev libeis-dev gcc-mingw-w64 mandoc
       - run: make test
+      - run: make sanitize
       - run: make test-ei
       - run: make evdev x11 saakvm-gui-x11 saakvm-gui-wayland
       - run: make win32 win64 gui-win32 gui-win64
@@ -23,3 +24,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: make test saakvm saakvm-gui test-mac
+      - run: make sanitize

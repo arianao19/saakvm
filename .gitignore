@@ -9,6 +9,7 @@
 /test-net
 /test-config
 /test-ei
+/san-*
 *.o
 /k
 .DS_Store

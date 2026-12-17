@@ -15,7 +15,7 @@ the most.
 
 ## Tests
 
-Run `make test` before sending a change. Add a test to `tests/` for any change to the wire
+Run `make test` and `make sanitize` before sending a change. Add a test to `tests/` for any change to the wire
 format, the transport, the config parser or held-key tracking. Changes to a backend need a
 note saying which OS versions you ran it on.
 

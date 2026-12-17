@@ -14,6 +14,18 @@ test: test-wire test-net test-config
 	./test-net
 	./test-config
 
+# Unit tests and the fuzzer under AddressSanitizer and UndefinedBehaviorSanitizer (gcc or clang).
+SANITIZE = -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
+sanitize:
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(SANITIZE) $(LDFLAGS) -o san-wire tests/test-wire.c src/wire.c
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(SANITIZE) $(LDFLAGS) -o san-net tests/test-net.c src/net.c src/wire.c vendor/monocypher.c
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(SANITIZE) $(LDFLAGS) -o san-config tests/test-config.c src/config.c
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(SANITIZE) $(LDFLAGS) -o san-fuzz tests/fuzz.c src/config.c src/net.c src/wire.c vendor/monocypher.c
+	./san-wire
+	./san-net
+	./san-config
+	./san-fuzz
+
 test-config: tests/test-config.c src/config.c src/config.h
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-config.c src/config.c
 
@@ -137,6 +149,6 @@ gui-win-arm64: src/gui-win.c
 	$(ARM64_CC) $(CFLAGS) -D_WIN32_WINNT=0x0A00 -mwindows -DCORE_EXE='"saakvm-arm64.exe"' -o saakvm-gui-arm64.exe src/gui-win.c -lshell32
 
 clean:
-	rm -f test-wire test-net test-config test-ei saakvm saakvm-gui saakvm-gui-x11 saakvm-gui-wayland \
+	rm -f test-wire test-net test-config test-ei san-wire san-net san-config san-fuzz saakvm saakvm-gui saakvm-gui-x11 saakvm-gui-wayland \
 	    saakvm32.exe saakvm64.exe saakvm-gui32.exe saakvm-gui64.exe saakvm-arm64.exe saakvm-gui-arm64.exe
 	rm -rf Saakvm.app
