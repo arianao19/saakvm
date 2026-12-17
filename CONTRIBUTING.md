@@ -1,5 +1,7 @@
 # Contributing
 
+Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md).
+
 Bug reports with steps to reproduce, the OS and version, and the output of `saakvm run` help
 the most.
 
