@@ -1,0 +1,193 @@
+.Dd December 17, 2026
+.Dt SAAKVM 1
+.Os
+.Sh NAME
+.Nm saakvm
+.Nd share one keyboard and mouse across computers
+.Sh SYNOPSIS
+.Nm
+.Cm run
+.Op Fl f Ar file
+.Op Ar options
+.Nm
+.Cm config
+.Op Fl w
+.Op Fl f Ar file
+.Op Ar options
+.Nm
+.Cm keygen
+.Ar keyfile
+.Nm
+.Cm send
+.Nm
+.Cm receive Ns | Ns Cm trace
+.Sh DESCRIPTION
+.Nm
+captures the keyboard and mouse of one computer, the server,
+and moves them to other computers, the clients,
+when the pointer crosses the edge of the server's screen.
+Text copied on one machine can be pasted on the machine the pointer moves to.
+All traffic is encrypted and authenticated with a key shared by every machine.
+.Pp
+The commands are:
+.Bl -tag -width keygen
+.It Cm run
+Read the configuration file, apply the
+.Ar options ,
+and run in the configured mode until stopped.
+.It Cm config
+Print the configuration that
+.Cm run
+would use.
+With
+.Fl w ,
+also write it back to the file, atomically and with mode 0600.
+.It Cm keygen
+Create
+.Ar keyfile
+with 32 random bytes and mode 0600.
+It refuses to overwrite an existing file.
+.It Cm send , receive , trace
+Move bare frames over a pipe, for testing or for a transport such as
+.Xr ssh 1 .
+.Cm send
+writes captured input to standard output, which must be a pipe;
+.Cm receive
+injects frames read from standard input;
+.Cm trace
+prints them instead.
+These frames are neither encrypted nor authenticated.
+Not available on Windows.
+.El
+.Pp
+The options set the configuration key named in parentheses
+and override the file:
+.Bl -tag -width Ds
+.It Fl f Ar file
+Use
+.Ar file
+instead of the default configuration file.
+.It Fl m Ar mode
+.Pq Cm mode
+Either
+.Cm server
+or
+.Cm client .
+.It Fl c Ar host : Ns Ar port
+.Pq Cm connect
+The server to connect to.
+Write IPv6 addresses in brackets:
+.Li [::1]:24801 .
+.It Fl l Ar port
+.Pq Cm listen
+The port to listen on, 24801 by default.
+.It Fl k Ar keyfile
+.Pq Cm key
+The shared key.
+.It Fl t Ar key
+.Pq Cm toggle_key
+The key that moves control between the server and the last client:
+.Cm f1
+to
+.Cm f20 ,
+.Cm f8
+by default.
+.It Fl q Ar key
+.Pq Cm quit_key
+The key that stops the server,
+.Cm f1
+to
+.Cm f20
+or
+.Cm none ,
+.Cm f12
+by default.
+.It Fl n Ar name
+.Pq Cm name
+The client's name, 1 to 32 characters from
+.Li A-Z a-z 0-9 . _ - .
+The host name by default.
+.It Fl s Ar \(dqname x y\(dq | name
+.Pq Cm screen
+Place the client
+.Ar name
+at column
+.Ar x
+and row
+.Ar y
+of the server's grid,
+where the server is at 0 0, x grows to the right and y grows down.
+Both range from \-1000 to 1000.
+A bare
+.Ar name
+removes the client from the grid.
+May be given more than once.
+.El
+.Sh CONFIGURATION
+The file holds one
+.Ar key No = Ar value
+pair per line, using the keys above.
+Lines starting with
+.Ql #
+are comments.
+Unknown or repeated keys, invalid values, and lines longer than 1 KB
+are errors reported with their line number.
+Nothing is expanded or executed.
+.Bd -literal -offset indent
+mode = server
+listen = 24801
+key = /home/me/.config/saakvm/key
+screen = laptop 1 0
+screen = tv 0 -1
+.Ed
+.Sh ENVIRONMENT
+.Bl -tag -width SAAKVM_SCREEN
+.It Ev SAAKVM_SCREEN
+The desktop size as
+.Ar width Ns x Ns Ar height ,
+for kernel input on Linux, which cannot see the desktop.
+.It Ev LIBEI_SOCKET
+An EIS socket to inject into on Wayland,
+instead of asking the RemoteDesktop portal.
+.It Ev XDG_CONFIG_HOME
+Where the default configuration file lives.
+.El
+.Sh FILES
+.Bl -tag -width Ds -compact
+.It Pa $XDG_CONFIG_HOME/saakvm/saakvm.conf
+.It Pa ~/.config/saakvm/saakvm.conf
+The configuration file on Unix.
+.It Pa %APPDATA%\esaakvm\esaakvm.conf
+The configuration file on Windows.
+.El
+.Sh EXIT STATUS
+.Ex -std
+A usage or configuration error exits with 2.
+.Sh EXAMPLES
+Make a key, then copy it to every machine over a channel you trust:
+.Dl $ saakvm keygen ~/.config/saakvm/key
+.Pp
+On the server, place a client to the right and start:
+.Bd -literal -offset indent
+$ saakvm config -w -m server -k ~/.config/saakvm/key -s 'laptop 1 0'
+$ saakvm run
+.Ed
+.Pp
+On the client:
+.Bd -literal -offset indent
+$ saakvm config -w -m client -k ~/.config/saakvm/key \e
+    -c server.lan:24801 -n laptop
+$ saakvm run
+.Ed
+.Sh SEE ALSO
+The protocol is described in
+.Pa docs/protocol.md
+in the source distribution.
+.Sh BUGS
+Only text is shared through the clipboard.
+On a Wayland server that uses the InputCapture portal,
+the toggle key works only while the pointer is on a client.
+.Sh SECURITY CONSIDERATIONS
+Anyone who holds the key file can type on every client.
+.Nm
+refuses a key file that other users can read.

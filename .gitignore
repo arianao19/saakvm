@@ -1,0 +1,22 @@
+# Build output
+/saakvm
+/saakvm-gui
+/saakvm-gui-x11
+/saakvm-gui-wayland
+/Saakvm.app
+/*.exe
+/test-wire
+/test-net
+/test-config
+/test-ei
+*.o
+/k
+.DS_Store
+._*
+
+# Local notes and scratch space, never published
+/build/
+/STATE.md
+/STATE.md.history.md
+/STATE.md.history.md.lock
+/HANDOFF.md

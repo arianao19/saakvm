@@ -1,0 +1,25 @@
+name: ci
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libx11-dev libxtst-dev libxext-dev libxi-dev \
+            libwayland-dev libxkbcommon-dev libei-dev libeis-dev gcc-mingw-w64 mandoc
+      - run: make test
+      - run: make test-ei
+      - run: make evdev x11 saakvm-gui-x11 saakvm-gui-wayland
+      - run: make win32 win64 gui-win32 gui-win64
+      - run: mandoc -T lint -W warning docs/saakvm.1
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make test saakvm saakvm-gui test-mac
