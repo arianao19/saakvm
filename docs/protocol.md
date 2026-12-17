@@ -75,7 +75,8 @@ counter, or a record cut short for more than a second ends the session.
 After the handshake the client sends HELLO with its screen size and name length, then NAME
 frames that spell the name. The server matches the name to its layout and from then on:
 
-- sends PING every 500 ms, and the client answers with PING;
+- sends PING every 2 seconds, and every 125 ms while the client holds a key or button; the
+  client answers each PING;
 - sends ABS when the pointer enters the client, then input frames while it stays there;
 - sends RESET when the pointer leaves, and the client releases what the server held there;
 - sends CLIP and CLIP_DATA with the server's clipboard when the pointer enters, if it changed.

@@ -425,7 +425,7 @@ static int keygen(const char *path)
 
 /* ---- server: many clients placed on a grid around this screen ---- */
 
-enum { PENDING_MAX = 32, HANDSHAKE_MS = 2000, HANDSHAKE_GRACE_MS = 500, BUSY_TICK_MS = 10, IDLE_TICK_MS = 100, ALL_BEAT_MS = 500 };
+enum { PENDING_MAX = 32, HANDSHAKE_MS = 2000, HANDSHAKE_GRACE_MS = 500, BUSY_TICK_MS = 10, IDLE_TICK_MS = 100, ALL_BEAT_MS = 2000 };
 enum { KEYS, TAG, GREETING, RUNNING };  /* client states */
 
 typedef struct {
@@ -967,6 +967,8 @@ static long server_tick(void)
             shaking = 1;
         }
     }
+    /* Liveness for every client, well inside the 5 s silence limit. Only a client holding our
+     * keys needs more (below); faster beats would wake every idle client's radio for nothing. */
     if (now >= server.next_all) {
         for (int i = 0; i < server.count; ++i)
             if (server.client[i].fd >= 0 && server.client[i].state == RUNNING)
