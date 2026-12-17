@@ -39,6 +39,8 @@ typedef long suseconds_t;  /* type of Winsock timeval.tv_usec */
 #include "monocypher.h"
 #include "wire.h"
 
+#define SAAKVM_VERSION "0.1.0"  /* the release workflow checks this against the tag */
+
 /* Active network transport; -1 means stdio mode. */
 static int link_fd = -1;
 static Session link_session;
@@ -1281,6 +1283,8 @@ int main(int argc, char **argv)
         return configured(argc - 1, argv + 1, argv[1][0] == 'c');
     if (argc == 3 && strcmp(argv[1], "keygen") == 0)
         return keygen(argv[2]);
+    if (argc == 2 && strcmp(argv[1], "version") == 0)
+        return puts("saakvm " SAAKVM_VERSION) < 0;
 #ifndef _WIN32
     if (argc == 2 && strcmp(argv[1], "send") == 0)
         return send_input();
@@ -1289,6 +1293,6 @@ int main(int argc, char **argv)
     if (argc == 2 && strcmp(argv[1], "trace") == 0)
         return receive_stream(report, NULL);
 #endif
-    fputs("usage: saakvm run|config|send|receive|trace|keygen ...\n", stderr);
+    fputs("usage: saakvm run|config|send|receive|trace|keygen|version ...\n", stderr);
     return 2;
 }

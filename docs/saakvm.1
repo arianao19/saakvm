@@ -18,6 +18,8 @@
 .Cm keygen
 .Ar keyfile
 .Nm
+.Cm version
+.Nm
 .Cm send
 .Nm
 .Cm receive Ns | Ns Cm trace
@@ -47,6 +49,8 @@ Create
 .Ar keyfile
 with 32 random bytes and mode 0600.
 It refuses to overwrite an existing file.
+.It Cm version
+Print the version.
 .It Cm send , receive , trace
 Move bare frames over a pipe, for testing or for a transport such as
 .Xr ssh 1 .
