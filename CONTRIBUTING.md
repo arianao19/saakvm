@@ -15,10 +15,29 @@ the most.
 
 ## Tests
 
-Run `make test` and `make sanitize` before sending a change. Add a test to `tests/` for any change to the wire
-format, the transport, the config parser or held-key tracking. Changes to a backend need a
-note saying which OS versions you ran it on.
+Run `make test` and `make sanitize` before sending a change. Add a test to `tests/` for any
+change to the wire format, the transport, the config parser or held-key tracking. Changes to
+a backend need a note saying which OS versions you ran it on.
+
+## Changes
+
+Open an issue first for anything larger than a fix, so the design can be agreed before the
+work. Then:
+
+1. Fork, and branch from `main`.
+2. Make the change with its test, and add a line under Unreleased in `CHANGELOG.md` if users
+   will notice it.
+3. Open a pull request. CI must pass on Linux and macOS before it is merged. `main` takes
+   squash or rebase merges only, so history stays linear.
 
 ## Commits
 
-One logical change per commit, with a short subject line and a body that explains why.
+One logical change per commit. The subject is imperative and under about 60 characters,
+optionally prefixed with the area (`x11:`, `server:`, `docs:`). The body explains why, with
+measurements when the change is about speed or size.
+
+## Releases
+
+Maintainers only. Move the Unreleased entries in `CHANGELOG.md` under the new version and
+date, set `SAAKVM_VERSION` in `src/core.c`, merge, then push a signed tag `vX.Y.Z`. The release
+workflow checks the tag against the source, builds the packages and publishes the release.

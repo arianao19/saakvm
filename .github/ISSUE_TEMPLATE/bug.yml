@@ -1,0 +1,48 @@
+name: Bug report
+description: Something does not work as documented.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: For security problems use "Report a vulnerability" under the Security tab instead.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `saakvm version`, or the commit you built.
+    validations:
+      required: true
+  - type: textarea
+    id: machines
+    attributes:
+      label: Machines
+      description: For the server and each client involved, the OS and version, the backend (for example X11, Wayland, evdev) and how they are connected (wired, Wi-Fi, VPN).
+      placeholder: |
+        server: Debian 13, Wayland (GNOME 48), wired
+        client: Windows 11 24H2, Wi-Fi
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected and what happened
+    validations:
+      required: true
+  - type: textarea
+    id: config
+    attributes:
+      label: Configuration
+      description: Output of `saakvm config` on the machines involved. It never contains the key itself.
+      render: text
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: What `saakvm run` printed on the server and the client.
+      render: text
