@@ -34,6 +34,11 @@ uint64_t plat_now_ms(void)
 static Display *open_display(void)
 {
     Display *display = XOpenDisplay(NULL);
+    /* A busy X server refuses some of a burst of new connections; it frees up within moments. */
+    for (int tries = 0; !display && getenv("DISPLAY") && tries < 10; ++tries) {
+        poll(NULL, 0, 200);
+        display = XOpenDisplay(NULL);
+    }
     int event, error, major, minor;
     if (!display) {
         fputs("Cannot open X display. Is DISPLAY set?\n", stderr);

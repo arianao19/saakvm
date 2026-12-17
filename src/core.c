@@ -425,7 +425,7 @@ static int keygen(const char *path)
 
 /* ---- server: many clients placed on a grid around this screen ---- */
 
-enum { PENDING_MAX = 32, HANDSHAKE_MS = 2000, BUSY_TICK_MS = 10, IDLE_TICK_MS = 100, ALL_BEAT_MS = 500 };
+enum { PENDING_MAX = 32, HANDSHAKE_MS = 2000, HANDSHAKE_GRACE_MS = 500, BUSY_TICK_MS = 10, IDLE_TICK_MS = 100, ALL_BEAT_MS = 500 };
 enum { KEYS, TAG, GREETING, RUNNING };  /* client states */
 
 typedef struct {
@@ -925,11 +925,11 @@ static long server_tick(void)
         if (readable[k] && server.client[index[k]].fd >= 0)
             shaking |= client_input(index[k], now);
     if (readable[0]) {
-        int fd;
         /* A bounded batch per tick: the rest wait in the backlog, input keeps flowing. */
-        for (int batch = 0; batch < PENDING_MAX && (fd = net_accept_socket(server.listener)) >= 0; ++batch) {
-            /* Peers that have not proven the key get few slots; the oldest gives way, so a
-             * flood of them cannot lock placed clients out. Peers that have proven it never do. */
+        for (int batch = 0; batch < PENDING_MAX; ++batch) {
+            /* Peers that have not proven the key get few slots. When they are full, the oldest
+             * gives way once it has had time to finish: a flood cannot lock placed clients
+             * out, and a burst of real clients does not push each other out. */
             int i = 0, free_slot = -1, oldest = -1, pending = 0;
             for (; i < SCREENS; ++i) {
                 const Client *o = &server.client[i];
@@ -942,7 +942,13 @@ static long server_tick(void)
                         oldest = i;
                 }
             }
-            if (oldest >= 0 && (pending >= PENDING_MAX || free_slot < 0)) {
+            int full = pending >= PENDING_MAX || free_slot < 0;
+            if (full && oldest >= 0 && now - server.client[oldest].since < HANDSHAKE_GRACE_MS)
+                break;
+            int fd = net_accept_socket(server.listener);
+            if (fd < 0)
+                break;
+            if (full && oldest >= 0) {
                 drop(oldest, "handshake evicted");
                 free_slot = oldest;
             }
@@ -983,6 +989,20 @@ static long server_tick(void)
     return wait;
 }
 
+/* The desktop can come up after us (a login item, an X server still starting, a display
+ * busy with other clients): wait for it as a client waits for its server. */
+static int wait_screen(int32_t *width, int32_t *height)
+{
+    for (int said = 0; !stopped; sleep(1)) {
+        if (plat_screen(width, height))
+            return 1;
+        if (!said++)
+            fputs("waiting for the screen (kernel input needs SAAKVM_SCREEN=WIDTHxHEIGHT)\n", stderr);
+        watch_parent();
+    }
+    return 0;
+}
+
 static int run_server(const Config *config)
 {
     /* server is static and zero; clearing it all would fault in the clipboard buffers. */
@@ -990,12 +1010,12 @@ static int run_server(const Config *config)
         server.client[i].fd = -1;
     server.config = config;
     server.active = server.last = server.left = server.in_from = -1;
-    if (!plat_screen(&server.width, &server.height)) {
-        fputs("cannot read the screen size (kernel input: set SAAKVM_SCREEN=WIDTHxHEIGHT)\n", stderr);
-        return 1;
-    }
     if (!key_load(server.psk, config->key)) {
         key_error(config->key);
+        return 1;
+    }
+    if (!wait_screen(&server.width, &server.height)) {
+        crypto_wipe(server.psk, KEY_SIZE);
         return 1;
     }
 #ifndef _WIN32
@@ -1052,14 +1072,16 @@ static int run_client(const Config *config)
         if (!n)
             memcpy(name, "client", sizeof "client");
     }
-    int32_t width, height;
-    if (!plat_screen(&width, &height) || width > SCREEN_MAX || height > SCREEN_MAX) {
-        fputs("cannot read the screen size (kernel input: set SAAKVM_SCREEN=WIDTHxHEIGHT)\n", stderr);
-        return 1;
-    }
     uint8_t psk[KEY_SIZE];
     if (!key_load(psk, config->key)) {
         key_error(config->key);
+        return 1;
+    }
+    int32_t width, height;
+    if (!wait_screen(&width, &height) || width > SCREEN_MAX || height > SCREEN_MAX) {
+        if (!stopped)
+            fputs("screen larger than the protocol allows\n", stderr);
+        crypto_wipe(psk, KEY_SIZE);
         return 1;
     }
     void *context = plat_inject_open();
