@@ -9,10 +9,12 @@ MAC_FRAMEWORKS = -framework ApplicationServices -framework CoreFoundation
 CORE = src/core.c src/config.c src/keymap.c src/wire.c src/net.c vendor/monocypher.c
 CORE_H = src/config.h src/keymap.h src/plat.h src/wire.h src/net.h vendor/monocypher.h
 
-test: test-wire test-net test-config
+test: test-wire test-net test-config test-keymap test-core
 	./test-wire
 	./test-net
 	./test-config
+	./test-keymap
+	./test-core
 
 # Unit tests and the fuzzer under AddressSanitizer and UndefinedBehaviorSanitizer (gcc or clang).
 SANITIZE = -O1 -g -fno-omit-frame-pointer -fsanitize=address,undefined -fno-sanitize-recover=all
@@ -21,10 +23,14 @@ sanitize:
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(SANITIZE) $(LDFLAGS) -o san-net tests/test-net.c src/net.c src/wire.c vendor/monocypher.c
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(SANITIZE) $(LDFLAGS) -o san-config tests/test-config.c src/config.c
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(SANITIZE) $(LDFLAGS) -o san-fuzz tests/fuzz.c src/config.c src/net.c src/wire.c vendor/monocypher.c
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(SANITIZE) $(LDFLAGS) -o san-keymap tests/test-keymap.c src/keymap.c
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(SANITIZE) $(LDFLAGS) -o san-core tests/test-core.c $(CORE_LIBS)
 	./san-wire
 	./san-net
 	./san-config
 	./san-fuzz
+	./san-keymap
+	./san-core
 
 # Vendored Monocypher against the hashes in vendor/README.
 vendor-check:
@@ -36,6 +42,14 @@ test-config: tests/test-config.c src/config.c src/config.h
 
 test-wire: tests/test-wire.c src/wire.c src/wire.h
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-wire.c src/wire.c
+
+test-keymap: tests/test-keymap.c src/keymap.c src/keymap.h
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-keymap.c src/keymap.c
+
+# core.c is #included by the test, which stands in for the platform layer.
+CORE_LIBS = src/config.c src/keymap.c src/wire.c src/net.c vendor/monocypher.c
+test-core: tests/test-core.c $(CORE) $(CORE_H)
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-core.c $(CORE_LIBS)
 
 test-net: tests/test-net.c src/net.c src/wire.c vendor/monocypher.c src/net.h src/wire.h vendor/monocypher.h
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-net.c src/net.c src/wire.c vendor/monocypher.c
@@ -154,6 +168,6 @@ gui-win-arm64: src/gui-win.c
 	$(ARM64_CC) $(CFLAGS) -D_WIN32_WINNT=0x0A00 -mwindows -DCORE_EXE='"saakvm-arm64.exe"' -o saakvm-gui-arm64.exe src/gui-win.c -lshell32
 
 clean:
-	rm -f test-wire test-net test-config test-ei san-wire san-net san-config san-fuzz saakvm saakvm-gui saakvm-gui-x11 saakvm-gui-wayland \
+	rm -f test-wire test-net test-config test-keymap test-core test-ei san-wire san-net san-config san-fuzz san-keymap san-core saakvm saakvm-gui saakvm-gui-x11 saakvm-gui-wayland \
 	    saakvm32.exe saakvm64.exe saakvm-gui32.exe saakvm-gui64.exe saakvm-arm64.exe saakvm-gui-arm64.exe
 	rm -rf Saakvm.app

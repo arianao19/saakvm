@@ -14,6 +14,8 @@
 #define scratch(name) tmpfile()
 #endif
 
+static char last_err[256];  /* what the last parse() reported */
+
 static int parse(Config *config, const char *text)
 {
     FILE *in = scratch("tc-in.tmp"), *err = scratch("tc-err.tmp");
@@ -22,6 +24,8 @@ static int parse(Config *config, const char *text)
     rewind(in);
     config_default(config);
     int ok = config_read(config, in, "t", err);
+    rewind(err);
+    last_err[fread(last_err, 1, sizeof last_err - 1, err)] = '\0';
     fclose(in);
     fclose(err);
     return ok;
@@ -49,7 +53,7 @@ int main(void)
         "name = a b\n", "name = a/b\n", "name = 123456789012345678901234567890123\n",
         "name = a\nname = b\n", "screen = a\x01 1 0\n", "screen = a 1\n", "screen = a 1 0 2\n",
         "screen = a 0 0\n", "screen = a 1001 0\n", "screen = a 1 x\n",
-        "screen = a 1 0\nscreen = b 1 0\n",
+        "screen = a 1 0\nscreen = b 1 0\n", "connect = [h\n", "screen = a 0000000000000001\n",
     };
     for (size_t i = 0; i < sizeof bad / sizeof *bad; ++i)
         assert(!parse(&c, bad[i]));
@@ -71,12 +75,35 @@ int main(void)
     longline[1279] = '\0';  /* a last line without a newline */
     assert(parse(&c, longline));
 
+    /* Edges: the top port, a 32-byte name, the UTF-8 mark Notepad writes. */
+    assert(parse(&c, "listen = 65535\n") && !strcmp(c.port, "65535"));
+    assert(parse(&c, "name = 12345678901234567890123456789012\n"));
+    assert(parse(&c, "\xEF\xBB\xBFmode = client\nkey = k\n") && c.mode == MODE_CLIENT && !strcmp(c.key, "k"));
+    /* Errors name the file and line. */
+    assert(!parse(&c, "mode = client\nmode = client\n") && !strcmp(last_err, "t:2: duplicate mode\n"));
+    /* Set directly (as the GUI does): the same rules as in a file, no leftovers. */
+    char trailing[4] = "k ";  /* the byte after its NUL is not a space either */
+    assert(config_set(&c, "key", trailing) && config_set(&c, "key", " k"));
+    assert(!config_set(&c, "name", "longer") && !config_set(&c, "name", "ab") && !strcmp(c.name, "ab"));
+#ifndef _WIN32
+    /* A directory opens but does not read: an error, not an empty config. */
+    FILE *dir = fopen(".", "r"), *err = scratch("tc-err.tmp");
+    assert(dir && err);
+    config_default(&c);
+    assert(!config_read(&c, dir, ".", err));
+    fclose(dir);
+    fclose(err);
+#endif
+
     /* Layout: place, move, swap cells through moves, remove. */
     assert(parse(&c, "mode = server\nkey = k\nscreen = a 1 0\nscreen = b -1 0\nscreen = a 0 1\n"
                      "screen = c 1 0\nscreen = b\n") && !config_check(&c));
     assert(c.mode == MODE_SERVER && c.screens == 2);
     assert(!strcmp(c.screen[0].name, "a") && c.screen[0].x == 0 && c.screen[0].y == 1);
     assert(!strcmp(c.screen[1].name, "c") && c.screen[1].x == 1 && c.screen[1].y == 0);
+    Config fresh;  /* removing a screen leaves no trace */
+    assert(parse(&fresh, "screen = a 1 0\n"));
+    assert(parse(&c, "screen = a 1 0\nscreen = b 2 0\nscreen = b\n") && !memcmp(&c, &fresh, sizeof c));
     assert(parse(&c, "mode = client\nkey = k\n") && config_check(&c));
     assert(parse(&c, "mode = client\nconnect = s:1\nkey = k\nname = Lap-top_1.x\n") && !config_check(&c));
     for (int i = 0; i < SCREENS; ++i) {

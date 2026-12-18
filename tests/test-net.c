@@ -18,11 +18,14 @@
 #include <ws2tcpip.h>
 #include <windows.h>
 #else
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -30,6 +33,14 @@
 #include "net.h"
 
 #ifndef _WIN32
+/* usleep left POSIX in 2008; the BSDs and glibc hide it under 200809L. */
+static void sleep_us(long us)
+{
+    struct timespec t = {us / 1000000, us % 1000000 * 1000};
+    while (nanosleep(&t, &t) < 0 && errno == EINTR)
+        ;
+}
+
 static int read_all(int fd, uint8_t *buf, size_t size)
 {
     size_t used = 0;
@@ -213,6 +224,60 @@ static void core_records(void)
     }
 
     crypto_wipe(psk, KEY_SIZE);
+}
+
+/* Keys, tags and records exactly as docs/protocol.md defines them, rebuilt from the primitives:
+ * both peers deriving the same wrong thing would still talk to each other, but not to a release. */
+static void core_spec(void)
+{
+    uint8_t psk[KEY_SIZE];
+    Ephemeral ec, es;
+    for (int i = 0; i < 32; ++i) {
+        psk[i] = (uint8_t)i;
+        ec.secret[i] = (uint8_t)(0x40 + i);
+        es.secret[i] = (uint8_t)(0x80 + i);
+    }
+    crypto_x25519_public_key(ec.pub, ec.secret);
+    crypto_x25519_public_key(es.pub, es.secret);
+    uint8_t dh[32], msg[7 + 32 + 32 + 32], k[64], want[4][32];
+    crypto_x25519(dh, ec.secret, es.pub);
+    memcpy(msg, "saakvm1", 7);
+    memcpy(msg + 7, ec.pub, 32);
+    memcpy(msg + 39, es.pub, 32);
+    memcpy(msg + 71, dh, 32);
+    crypto_blake2b_keyed(k, 64, psk, KEY_SIZE, msg, sizeof msg);
+    const char *labels[4] = {"cs", "sc", "ts", "tc"};
+    for (int i = 0; i < 4; ++i)
+        crypto_blake2b_keyed(want[i], 32, k, 64, (const uint8_t *)labels[i], 2);
+
+    Session cli, srv;
+    uint8_t co[TAG_SIZE], cp[TAG_SIZE], so[TAG_SIZE], sp[TAG_SIZE];
+    assert(session_derive(&cli, co, cp, psk, &ec, es.pub, 0));
+    assert(session_derive(&srv, so, sp, psk, &es, ec.pub, 1));
+    assert(!memcmp(cli.send_key, want[0], 32) && !memcmp(srv.recv_key, want[0], 32));
+    assert(!memcmp(cli.recv_key, want[1], 32) && !memcmp(srv.send_key, want[1], 32));
+    assert(!memcmp(so, want[2], TAG_SIZE) && !memcmp(cp, want[2], TAG_SIZE));
+    assert(!memcmp(co, want[3], TAG_SIZE) && !memcmp(sp, want[3], TAG_SIZE));
+
+    /* Record n: XChaCha20-Poly1305 under the direction's key, nonce 16 zero bytes || n (LE). */
+    uint8_t frame[FRAME_SIZE], record[RECORD_SIZE], expect[RECORD_SIZE], out[FRAME_SIZE];
+    uint8_t nonce[24] = {0};
+    for (int i = 0; i < 8; ++i)
+        nonce[16 + i] = (uint8_t)(8 - i);  /* 0x0102030405060708 */
+    encode(frame, (Event){KEY_DOWN, 4, 0, 0});
+    crypto_aead_lock(expect, expect + FRAME_SIZE, want[0], nonce, NULL, 0, frame, FRAME_SIZE);
+    cli.send_count = srv.recv_count = UINT64_C(0x0102030405060708);
+    assert(seal(&cli, record, frame) && !memcmp(record, expect, RECORD_SIZE));
+    assert(open_record(&srv, out, record) && !memcmp(out, frame, FRAME_SIZE));
+    assert(cli.send_count == UINT64_C(0x0102030405060709) && srv.recv_count == cli.send_count);
+    srv.recv_count = UINT64_MAX;  /* an exhausted counter opens nothing */
+    assert(!open_record(&srv, out, record));
+
+    crypto_wipe(psk, KEY_SIZE);
+    crypto_wipe(&ec, sizeof ec);
+    crypto_wipe(&es, sizeof es);
+    crypto_wipe(&cli, sizeof cli);
+    crypto_wipe(&srv, sizeof srv);
 }
 
 #ifdef _WIN32
@@ -444,7 +509,7 @@ static void socket_stall(void)
     gettimeofday(&after, NULL);
     long elapsed = (after.tv_sec - before.tv_sec) * 1000
         + (after.tv_usec - before.tv_usec) / 1000;
-    assert(elapsed >= 1800);
+    assert(elapsed >= 1800 && elapsed < 5000);  /* gives up at the 2 s deadline, not later */
     crypto_wipe(psk, KEY_SIZE);
     close(sv[0]);
     kill(pid, SIGKILL);
@@ -497,6 +562,213 @@ static void socket_backpressure(void)
     close(sv[1]);
 }
 
+/* Writes buf in three pieces 150 ms apart, as a slow link may deliver it: well inside the
+ * 2-second handshake deadline, but only if the deadline clock runs at the right rate. */
+static void write_pieces(int fd, const uint8_t *buf, size_t size)
+{
+    size_t cut[] = {0, size / 3, size / 2, size};
+    for (int i = 0; i < 3; ++i) {
+        assert(write(fd, buf + cut[i], cut[i + 1] - cut[i]) == (ssize_t)(cut[i + 1] - cut[i]));
+        sleep_us(150000);
+    }
+}
+
+/* The handshake waits for the rest of a message that arrives in pieces, in both roles. */
+static void socket_pieces(void)
+{
+    uint8_t psk[KEY_SIZE];
+    assert(random_bytes(psk, KEY_SIZE));
+    for (int server = 0; server <= 1; ++server) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        pid_t pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            close(sv[0]);
+            Ephemeral e;
+            Session s;
+            uint8_t in[48], own[TAG_SIZE], peer[TAG_SIZE], out[48];
+            assert(ephemeral_make(&e));
+            if (server) {  /* the peer is a client */
+                write_pieces(sv[1], e.pub, 32);
+                assert(read_all(sv[1], in, 48));
+                assert(session_derive(&s, own, peer, psk, &e, in, 0));
+                assert(crypto_verify16(in + 32, peer) == 0);
+                write_pieces(sv[1], own, TAG_SIZE);
+            } else {
+                assert(read_all(sv[1], in, 32));
+                assert(session_derive(&s, own, peer, psk, &e, in, 1));
+                memcpy(out, e.pub, 32);
+                memcpy(out + 32, own, TAG_SIZE);
+                write_pieces(sv[1], out, 48);
+                assert(read_all(sv[1], in, TAG_SIZE) && crypto_verify16(in, peer) == 0);
+            }
+            _exit(0);
+        }
+        close(sv[1]);
+        Session s;
+        assert(handshake(sv[0], psk, &s, server));
+        close(sv[0]);
+        int status;
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+    crypto_wipe(psk, KEY_SIZE);
+}
+
+static int cloexec_set(int fd)
+{
+    int flags = fcntl(fd, F_GETFD);
+    return flags >= 0 && (flags & FD_CLOEXEC);
+}
+
+/* Can this host listen on IPv6 and take IPv4 on the same socket? OpenBSD cannot, nor a
+ * host with IPv6 turned off. */
+static int dual_stack(void)
+{
+    struct sockaddr_in6 any;
+    memset(&any, 0, sizeof any);
+    any.sin6_family = AF_INET6;
+    any.sin6_addr = in6addr_any;
+    int fd = socket(AF_INET6, SOCK_STREAM, 0), zero = 0;
+    int ok = fd >= 0 && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, sizeof zero) == 0
+        && bind(fd, (struct sockaddr *)&any, sizeof any) == 0;
+    if (fd >= 0)
+        close(fd);
+    return ok;
+}
+
+/* Reads one whole message the way the server does: poll, then nonblocking reads. */
+static void poll_read(int fd, uint8_t *buf, size_t size)
+{
+    size_t used = 0;
+    for (int i = 0; used < size; ++i) {
+        int fds[1] = {fd};
+        uint8_t ready[1];
+        assert(i < 500 && net_poll(fds, 1, ready));
+        long n = ready[0] ? net_recv(fd, buf + used, size - used) : 0;
+        assert(n >= 0);
+        used += (size_t)n;
+        if (!n)
+            sleep_us(10000);
+    }
+}
+
+/* The TCP path as the server and client run it: listen on every address, connect, the
+ * nonblocking server-side handshake (accept, poll, answer), then a record each way. */
+static void socket_tcp(void)
+{
+    uint8_t psk[KEY_SIZE];
+    assert(random_bytes(psk, KEY_SIZE));
+    int listener = net_listen("0");
+    assert(listener >= 0 && cloexec_set(listener) && net_nonblocking(listener));
+    struct sockaddr_storage address;
+    socklen_t size = sizeof address;
+    assert(getsockname(listener, (struct sockaddr *)&address, &size) == 0);
+    int reuse = 0;
+    socklen_t reuse_size = sizeof reuse;  /* a restarted server must not wait out TIME_WAIT */
+    assert(getsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &reuse, &reuse_size) == 0 && reuse);
+    /* Every address, so other computers reach it; both families where the host can. */
+    if (address.ss_family == AF_INET6) {
+        struct sockaddr_in6 *a6 = (struct sockaddr_in6 *)&address;
+        assert(!memcmp(&a6->sin6_addr, &in6addr_any, sizeof in6addr_any));
+    } else {
+        assert(!dual_stack());
+        assert(((struct sockaddr_in *)&address)->sin_addr.s_addr == htonl(INADDR_ANY));
+    }
+    char port[8];  /* both families keep the port at the same offset */
+    snprintf(port, sizeof port, "%u", (unsigned)ntohs(((struct sockaddr_in *)&address)->sin_port));
+    assert(net_listen(port) < 0);  /* in use stays in use */
+
+    int lfds[1] = {listener};
+    uint8_t ready[1] = {1};
+    assert(net_poll(lfds, 1, ready) && !ready[0]);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        Session s;
+        int fd = net_connect("127.0.0.1", port, psk, &s);
+        assert(fd >= 0 && cloexec_set(fd) && !(fcntl(fd, F_GETFL) & O_NONBLOCK));
+        uint8_t frame[FRAME_SIZE], record[RECORD_SIZE];
+        encode(frame, (Event){KEY_DOWN, 9, 0, 0});
+        assert(seal(&s, record, frame) && send_all(fd, record, RECORD_SIZE));
+        assert(read_all(fd, record, RECORD_SIZE) && open_record(&s, frame, record));
+        Event e;
+        assert(decode(&e, frame) && e.kind == PING);
+        net_close(fd);
+        _exit(0);
+    }
+    for (int i = 0; i < 500 && !ready[0]; ++i) {
+        sleep_us(10000);
+        assert(net_poll(lfds, 1, ready));
+    }
+    assert(ready[0]);
+    int fd = net_accept_socket(listener);
+    assert(fd >= 0 && cloexec_set(fd) && (fcntl(fd, F_GETFL) & O_NONBLOCK));
+    uint8_t in[48], reply[48], tag[TAG_SIZE], frame[FRAME_SIZE];
+    Session s;
+    Event e;
+    poll_read(fd, in, 32);
+    assert(handshake_answer(&s, tag, reply, psk, in) && net_send_now(fd, reply, sizeof reply));
+    poll_read(fd, in, TAG_SIZE);
+    assert(crypto_verify16(in, tag) == 0);
+    poll_read(fd, in, RECORD_SIZE);
+    assert(open_record(&s, frame, in) && decode(&e, frame) && e.kind == KEY_DOWN && e.code == 9);
+    encode(frame, (Event){PING, 0, 0, 0});
+    assert(seal(&s, in, frame) && net_send_now(fd, in, RECORD_SIZE));
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    net_close(fd);
+
+    /* The blocking accept with its handshake: a wrong key fails, the right one by name works. */
+    assert(fcntl(listener, F_SETFL, fcntl(listener, F_GETFL) & ~O_NONBLOCK) == 0);
+    for (int right = 0; right <= 1; ++right) {
+        pid = fork();
+        assert(pid >= 0);
+        if (pid == 0) {
+            uint8_t key[KEY_SIZE];
+            memcpy(key, psk, KEY_SIZE);
+            key[0] ^= (uint8_t)!right;
+            Session c;
+            int c_fd = net_connect("localhost", port, key, &c);
+            assert(right ? c_fd >= 0 : c_fd < 0);
+            if (c_fd >= 0)
+                net_close(c_fd);
+            _exit(0);
+        }
+        fd = net_accept(listener, psk, &s);
+        assert(right ? fd >= 0 && cloexec_set(fd) : fd < 0);
+        if (fd >= 0)
+            net_close(fd);
+        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    }
+
+    /* A closed port is refused at once, not after the connect timeout, and leaves no socket
+     * behind: a client retries in a loop for as long as the server is down. */
+    net_close(listener);
+    struct timeval before, after;
+    int lowest = dup(0);
+    close(lowest);
+    gettimeofday(&before, NULL);
+    assert(net_connect("127.0.0.1", port, psk, &s) < 0);
+    gettimeofday(&after, NULL);
+    assert((after.tv_sec - before.tv_sec) * 1000 + (after.tv_usec - before.tv_usec) / 1000 < 1000);
+    int next = dup(0);
+    close(next);
+    assert(next == lowest);
+    crypto_wipe(psk, KEY_SIZE);
+}
+
+/* A peer that has gone away fails the send instead of killing us (SIGPIPE is ignored). */
+static void socket_closed_peer(void)
+{
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    close(sv[1]);
+    uint8_t record[RECORD_SIZE] = {0};
+    assert(!send_all(sv[0], record, sizeof record));
+    close(sv[0]);
+}
+
 static void keyfile(void)
 {
     char dir[] = "/tmp/saakvm-net-XXXXXX";
@@ -517,6 +789,10 @@ static void keyfile(void)
     assert((st.st_mode & 0777) == 0600);
     assert(key_generate(path) == 0);
     assert(key_load(psk, path) == 1);
+    uint8_t written[KEY_SIZE + 1];  /* the key is the file's 32 bytes, read back whole */
+    int kfd = open(path, O_RDONLY);
+    assert(kfd >= 0 && read(kfd, written, sizeof written) == KEY_SIZE && !memcmp(written, psk, KEY_SIZE));
+    close(kfd);
 
     assert(chmod(path, 0644) == 0);
     assert(key_load(psk, path) == 0);
@@ -562,12 +838,16 @@ int main(void)
     core_role_swap();
     core_zero_peer();
     core_records();
+    core_spec();
     socket_roundtrip();
     socket_wrong_psk();
     socket_stall();
 #ifndef _WIN32
     socket_peer_dies();
     socket_backpressure();
+    socket_pieces();
+    socket_tcp();
+    socket_closed_peer();
 #endif
     keyfile();
     puts("net transport tests passed");

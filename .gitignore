@@ -8,6 +8,8 @@
 /test-wire
 /test-net
 /test-config
+/test-keymap
+/test-core
 /test-ei
 /san-*
 *.o
