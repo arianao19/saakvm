@@ -452,6 +452,51 @@ static void socket_stall(void)
     waitpid(pid, &status, 0);
 }
 
+/* A peer that dies mid-handshake fails it at once, not at the 2-second deadline. */
+static void socket_peer_dies(void)
+{
+    uint8_t psk[KEY_SIZE];
+    assert(random_bytes(psk, KEY_SIZE));
+    for (int server = 0; server <= 1; ++server) {
+        int sv[2];
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        uint8_t partial[20] = {0};
+        assert(write(sv[1], partial, sizeof partial) == (ssize_t)sizeof partial);
+        close(sv[1]);
+        Session s;
+        struct timeval before, after;
+        gettimeofday(&before, NULL);
+        assert(!handshake(sv[0], psk, &s, server));
+        gettimeofday(&after, NULL);
+        long elapsed = (after.tv_sec - before.tv_sec) * 1000
+            + (after.tv_usec - before.tv_usec) / 1000;
+        assert(elapsed < 1000);
+        close(sv[0]);
+    }
+    crypto_wipe(psk, KEY_SIZE);
+}
+
+/* A reader that stops draining: sends fail instead of blocking, then data and EOF still arrive. */
+static void socket_backpressure(void)
+{
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    assert(net_nonblocking(sv[0]) && net_nonblocking(sv[1]));
+    uint8_t record[RECORD_SIZE] = {0}, in[RECORD_SIZE];
+    assert(net_recv(sv[1], in, sizeof in) == 0);
+    long sent = 0;
+    while (net_send_now(sv[0], record, sizeof record))
+        assert(++sent < 1000000);
+    assert(sent > 0);
+    assert(net_send_some(sv[0], record, sizeof record) == 0);
+    assert(net_recv(sv[1], in, sizeof in) == RECORD_SIZE);
+    close(sv[0]);
+    while (net_recv(sv[1], in, sizeof in) > 0)
+        ;
+    assert(net_recv(sv[1], in, sizeof in) == -1);
+    close(sv[1]);
+}
+
 static void keyfile(void)
 {
     char dir[] = "/tmp/saakvm-net-XXXXXX";
@@ -488,11 +533,17 @@ static void keyfile(void)
     assert(chmod(short_path, 0600) == 0);
     assert(key_load(psk, short_path) == 0);
 
+    char fifo[256];
+    snprintf(fifo, sizeof fifo, "%s/fifo", tmp);
+    assert(mkfifo(fifo, 0600) == 0);
+    assert(key_load(psk, fifo) == 0);
+
     crypto_wipe(psk, KEY_SIZE);
     unlink(path);
     unlink(real);
     unlink(link);
     unlink(short_path);
+    unlink(fifo);
     rmdir(tmp);
 }
 #endif
@@ -514,6 +565,10 @@ int main(void)
     socket_roundtrip();
     socket_wrong_psk();
     socket_stall();
+#ifndef _WIN32
+    socket_peer_dies();
+    socket_backpressure();
+#endif
     keyfile();
     puts("net transport tests passed");
     return 0;
