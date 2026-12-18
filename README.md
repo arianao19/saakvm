@@ -2,19 +2,19 @@
 
 Saakvm shares one keyboard and mouse across computers on a network. Push the pointer off
 the edge of your screen and it appears on the next machine; type, click, and copy text there,
-then push it back. It covers the core of what Synergy, Barrier, Input Leap and Deskflow do,
-in one C program that needs only the platform's own input and window libraries.
+then push it back. It is one C program that needs only the platform's own input and window
+libraries.
 
 - One single-threaded C program per machine. The X11 backend forks a helper only to own the
-  clipboard. A Linux server with 200 clients on two other machines, one wired and one on
-  Wi-Fi, used about 3 MB of memory and 0.3 s of CPU per idle minute.
+  clipboard.
 - Input goes over TCP with `TCP_NODELAY` as 28-byte encrypted records, one write per event.
 - Every network connection is authenticated and encrypted: a shared 32-byte key, an X25519
   handshake and XChaCha20-Poly1305 records ([Monocypher](https://monocypher.org)).
 - Backends for Windows (x86, x64, ARM64), macOS (Intel and Apple silicon), Linux on X11,
-  Wayland or the console, FreeBSD and OpenBSD. Tested on Windows XP SP3 and 11, Mac OS X
-  10.6.8 and macOS 27, FreeBSD 13 and 15, OpenBSD 8.0, and Debian Linux under Xvfb and a
-  headless GNOME compositor. Other versions are untested.
+  Wayland or the console, FreeBSD and OpenBSD. CI runs the unit tests on Ubuntu 24.04 and
+  macOS 15 (Intel). Tested by hand on Windows XP SP3 and 11, Mac OS X 10.6.8 and macOS 27,
+  FreeBSD 13 and 15, OpenBSD 8.0, and Debian Linux under Xvfb and a headless GNOME
+  compositor. Other versions are untested.
 - One `name = value` configuration file, read and written by the command line and the GUIs
   through the same code.
 
@@ -23,8 +23,8 @@ in one C program that needs only the platform's own input and window libraries.
 [Releases](https://github.com/arianao19/saakvm/releases) carry Windows and macOS packages
 built by CI, with `SHA256SUMS` and build provenance (`gh attestation verify FILE -R
 arianao19/saakvm`). They are not code-signed: Windows SmartScreen warns on first start, and on
-macOS run `xattr -dr com.apple.quarantine Saakvm.app` once. On Linux and the BSDs, build from
-source.
+macOS run `xattr -dr com.apple.quarantine Saakvm.app` once. The macOS package needs macOS 11
+or later; on older Macs, and on Linux and the BSDs, build from source.
 
 ## Build
 
@@ -124,9 +124,12 @@ docs/       manual page, protocol
 - Not tested yet: Windows on ARM64, monitors with mixed DPI, the real GNOME consent dialog
   for the InputCapture portal, networks with packet loss, links slower than a home VPN,
   sleep and wake, and keyboard layouts other than US.
+- A Linux server with 200 clients on two other machines, one wired and one on
+  Wi-Fi, used about 3 MB of memory and 0.3 s of CPU per idle minute.
 - Wi-Fi adds latency spikes. Measured from the server's input to the client's pointer moving,
-  a wired client answered in about 1 ms (1.5 ms at the 99th percentile), a Wi-Fi client in
-  about 5 ms (20 to 35 ms at the 99th percentile). Use a cable where that matters.
+  over three rounds of 3000 moves on one home network, a wired client answered in about 1 ms
+  (1.3 to 1.8 ms at the 99th percentile), a Wi-Fi client in about 5 ms (33 to 38 ms at the
+  99th percentile). Use a cable where that matters.
 - On a Wayland server that uses the InputCapture portal, F8 works only while the pointer is
   on a client. Push the pointer across an edge to leave the server.
 - Kernel input on Linux cannot see the desktop size. Set `SAAKVM_SCREEN=WIDTHxHEIGHT` when the
