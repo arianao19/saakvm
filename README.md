@@ -12,8 +12,8 @@ libraries.
   handshake and XChaCha20-Poly1305 records ([Monocypher](https://monocypher.org)).
 - Backends for Windows (x86, x64, ARM64), macOS (Intel and Apple silicon), Linux on X11,
   Wayland or the console, FreeBSD and OpenBSD. CI runs the unit tests on Ubuntu 24.04 and
-  macOS 15 (Intel). Tested by hand on Windows XP SP3, Mac OS X 10.6.8 and macOS 27,
-  FreeBSD 13 and 15, OpenBSD 8.0, and Debian Linux under Xvfb and a headless GNOME
+  macOS 15 (Intel). Tested by hand on Windows XP SP3, Windows 11 (x64), Mac OS X 10.6.8 and
+  macOS 27, FreeBSD 13 and 15, OpenBSD 8.0, and Debian Linux under Xvfb and a headless GNOME
   compositor. Other versions are untested.
 - One `name = value` configuration file, read and written by the command line and the GUIs
   through the same code.
@@ -121,7 +121,11 @@ docs/       manual page, protocol
 ## Limits
 
 - Text clipboard only (UTF-8, up to 256 KB). No file transfer.
-- Not tested yet: Windows 11, Windows on ARM64, monitors with mixed DPI, the real GNOME consent dialog
+- Windows 11 was tested with `saakvm64.exe` from the 0.1.0 release and a macOS 27 peer. As a
+  client: pointer crossing, typing, and clipboard from Windows to macOS, by hand. As a server:
+  pointer crossing and clipboard both ways, driven by `SendInput` mouse moves instead of a
+  physical mouse. The 32-bit and GUI builds, and release of held keys, were not tested there.
+- Not tested yet: Windows on ARM64, monitors with mixed DPI, the real GNOME consent dialog
   for the InputCapture portal, networks with packet loss, links slower than a home VPN,
   sleep and wake, and keyboard layouts other than US.
 - Wi-Fi adds latency spikes. Measured from the server's input to the client's pointer moving,
