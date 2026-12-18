@@ -1,0 +1,7 @@
+monocypher.c and monocypher.h are Monocypher 4.0.3, unmodified, from src/ in
+https://monocypher.org/download/monocypher-4.0.3.tar.gz
+(the tarball matches the SHA-512 published next to it). `make vendor-check`
+compares the files with these hashes:
+
+57eb914fc88136119bd41655cccb8c250048bf54d470540625186f8ab16f64be  monocypher.c
+c494da712122da7ff679fdcf318a5317e84972b6c950fe9d896212947797facd  monocypher.h
