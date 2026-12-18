@@ -695,8 +695,8 @@ static void socket_tcp(void)
     assert(net_connect("127.0.0.1", port, psk, &s) < 0);
     DWORD elapsed = GetTickCount() - before;
     assert(GetProcessHandleCount(GetCurrentProcess(), &handles_after));
-    /* Windows retries a refused SYN twice (about 2 s): slower than elsewhere, still inside CONNECT_MS. */
-    assert(elapsed < 3000);
+    /* Without SYN retries Windows refuses at once too; Windows 7 and older still take about 2 s. */
+    assert(elapsed < 1000);
     assert(handles_after == handles);
     crypto_wipe(psk, KEY_SIZE);
 }
@@ -1188,6 +1188,12 @@ static void keyfile(void)
     assert(mkfifo(fifo, 0600) == 0);
     assert(key_load(psk, fifo) == 0);
 
+    /* Not readable by us, though ours: refused at open (root reads anything, so skip there). */
+    if (geteuid() != 0) {
+        assert(chmod(path, 0200) == 0);
+        assert(key_load(psk, path) == 0);
+    }
+
     crypto_wipe(psk, KEY_SIZE);
     unlink(path);
     unlink(real);
@@ -1196,7 +1202,161 @@ static void keyfile(void)
     unlink(fifo);
     rmdir(tmp);
 }
+
+/* More descriptors than the server could ever hold: refused, not overrun. */
+static void poll_bound(void)
+{
+    static int fds[1101];
+    static uint8_t readable[1101];
+    assert(!net_poll(fds, 1101, readable));
+}
+
+/* An IPv4 loopback listener on a free port, backlog as given. */
+static int loopback_listener(int backlog, struct sockaddr_in *address, char port[8])
+{
+    int listener = socket(AF_INET, SOCK_STREAM, 0);
+    memset(address, 0, sizeof *address);
+    address->sin_family = AF_INET;
+    address->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t size = sizeof *address;
+    assert(listener >= 0 && bind(listener, (struct sockaddr *)address, size) == 0 && listen(listener, backlog) == 0);
+    assert(getsockname(listener, (struct sockaddr *)address, &size) == 0);
+    snprintf(port, 8, "%u", (unsigned)ntohs(address->sin_port));
+    return listener;
+}
+
+static long since_ms(const struct timeval *before)
+{
+    struct timeval after;
+    gettimeofday(&after, NULL);
+    return (after.tv_sec - before->tv_sec) * 1000 + (after.tv_usec - before->tv_usec) / 1000;
+}
+
+/* A server that hangs up before it answers fails the connect at once. */
+static void socket_hangup(void)
+{
+    struct sockaddr_in address;
+    char port[8];
+    int listener = loopback_listener(1, &address, port);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        close(accept(listener, NULL, NULL));
+        _exit(0);
+    }
+    uint8_t psk[KEY_SIZE] = {0};
+    Session s;
+    struct timeval before;
+    gettimeofday(&before, NULL);
+    assert(net_connect("127.0.0.1", port, psk, &s) < 0);
+    assert(since_ms(&before) < 1000);
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    close(listener);
+}
+
+#ifdef __linux__
+/* A server that never answers (here: its backlog is full, so Linux drops the SYN) is given
+ * up at the connect deadline, not after the kernel's minutes of retries. */
+static void socket_unanswered(void)
+{
+    struct sockaddr_in address;
+    char port[8];
+    int listener = loopback_listener(0, &address, port), queued[4];
+    for (int i = 0; i < 4; ++i) {  /* fill the backlog; later ones wait for a SYN-ACK */
+        queued[i] = socket(AF_INET, SOCK_STREAM, 0);
+        assert(queued[i] >= 0 && fcntl(queued[i], F_SETFL, O_NONBLOCK) == 0);
+        assert(connect(queued[i], (struct sockaddr *)&address, sizeof address) == 0 || errno == EINPROGRESS);
+    }
+    uint8_t psk[KEY_SIZE] = {0};
+    Session s;
+    struct timeval before;
+    gettimeofday(&before, NULL);
+    assert(net_connect("127.0.0.1", port, psk, &s) < 0);
+    long elapsed = since_ms(&before);
+    assert(elapsed >= 2900 && elapsed < 4500);  /* CONNECT_MS is 3000 */
+    for (int i = 0; i < 4; ++i)
+        close(queued[i]);
+    close(listener);
+}
 #endif
+#endif
+
+static long clock_ms(void)
+{
+#ifdef _WIN32
+    return (long)GetTickCount();
+#else
+    struct timeval t;
+    gettimeofday(&t, NULL);
+    return t.tv_sec * 1000L + t.tv_usec / 1000;
+#endif
+}
+
+/* A connected pair: sv[0] runs the handshake, sv[1] is the scripted peer. */
+static void stream_pair(int sv[2])
+{
+#ifdef _WIN32
+    tcp_pair(sv);
+#else
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+#endif
+}
+
+/* Replies a peer may give mid-handshake: each fails at once and leaves no session behind. */
+static void handshake_refusals(void)
+{
+    uint8_t psk[KEY_SIZE], zero[48] = {0}, foreign[48] = {0};
+    assert(random_bytes(psk, KEY_SIZE));
+    Ephemeral e;
+    assert(ephemeral_make(&e));
+    memcpy(foreign, e.pub, 32);  /* a real key, then a tag made without the psk */
+    const struct {
+        int server;
+        const uint8_t *reply;
+        size_t size;
+    } cases[] = {
+        {0, zero, 0},      /* the server's side ends before it answers */
+        {0, zero, 48},     /* a low-order key: no shared secret */
+        {1, zero, 32},
+        {1, foreign, 48},
+    };
+    Session s, wiped;
+    memset(&wiped, 0, sizeof wiped);
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        int sv[2];
+        stream_pair(sv);
+        assert(!cases[i].size || send_all(sv[1], cases[i].reply, cases[i].size));
+#ifdef _WIN32
+        assert(shutdown((SOCKET)sv[1], SD_SEND) == 0);
+#else
+        assert(shutdown(sv[1], SHUT_WR) == 0);
+#endif
+        long before = clock_ms();
+        assert(!handshake(sv[0], psk, &s, cases[i].server));
+        assert(clock_ms() - before < 1000 && !memcmp(&s, &wiped, sizeof s));
+        net_close(sv[0]);
+        net_close(sv[1]);
+    }
+    crypto_wipe(&e, sizeof e);
+    crypto_wipe(psk, KEY_SIZE);
+}
+
+/* Names that do not resolve fail before a socket is made; an empty backlog does not block. */
+static void socket_refusals(void)
+{
+    uint8_t psk[KEY_SIZE] = {0};
+    Session s;
+    assert(net_listen("no-such-service") < 0);
+    assert(net_connect("127.0.0.1", "no-such-service", psk, &s) < 0);
+    long before = clock_ms();
+    assert(net_connect("255.255.255.255", "9", psk, &s) < 0);  /* broadcast: no TCP peer */
+    assert(clock_ms() - before < 1000);
+    int listener = net_listen("0");
+    assert(listener >= 0 && net_nonblocking(listener));
+    assert(net_accept(listener, psk, &s) < 0);
+    net_close(listener);
+}
 
 int main(void)
 {
@@ -1222,6 +1382,15 @@ int main(void)
     socket_tcp();
     socket_closed_peer();
     keyfile();
+    handshake_refusals();
+    socket_refusals();
+#ifndef _WIN32
+    poll_bound();
+    socket_hangup();
+#ifdef __linux__
+    socket_unanswered();
+#endif
+#endif
     puts("net transport tests passed");
     return 0;
 }

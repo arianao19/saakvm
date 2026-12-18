@@ -81,6 +81,8 @@ int main(void)
     assert(parse(&c, "\xEF\xBB\xBFmode = client\nkey = k\n") && c.mode == MODE_CLIENT && !strcmp(c.key, "k"));
     /* Errors name the file and line. */
     assert(!parse(&c, "mode = client\nmode = client\n") && !strcmp(last_err, "t:2: duplicate mode\n"));
+    assert(!parse(&c, "connect = h:0\n") && !strcmp(last_err, "t:1: connect: port must be 1-65535\n"));
+    assert(parse(&c, "mode = server\n") && !strcmp(config_check(&c), "key is not set"));
     /* Set directly (as the GUI does): the same rules as in a file, no leftovers. */
     char trailing[4] = "k ";  /* the byte after its NUL is not a space either */
     assert(config_set(&c, "key", trailing) && config_set(&c, "key", " k"));
