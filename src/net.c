@@ -739,11 +739,29 @@ static int set_blocking(int fd, int on)
 #endif
 }
 
+#ifdef _WIN32
+/* Windows answers a RST to its SYN by sending the SYN again (twice by default), so a closed
+ * port takes 2 s to refuse. SIO_TCP_INITIAL_RTO (Windows 8 and later; mstcpip.h hides it
+ * below that API level) turns SYN retries off: a refusal is seen at once, and a lost SYN is
+ * given up after the 1 s initial timeout, after which the client's reconnect loop tries again.
+ * Older Windows rejects the ioctl and keeps the 2 s. */
+static void no_syn_retries(int fd)
+{
+    struct {
+        USHORT rtt;             /* (USHORT)-1: TCP_INITIAL_RTO_UNSPECIFIED_RTT */
+        UCHAR max_syn_retries;  /* (UCHAR)-2: TCP_INITIAL_RTO_NO_SYN_RETRANSMISSIONS */
+    } rto = {(USHORT)-1, (UCHAR)-2};
+    DWORD size = 0;
+    WSAIoctl((SOCKET)fd, _WSAIOW(IOC_VENDOR, 17), &rto, sizeof rto, NULL, 0, &size, NULL, NULL);
+}
+#endif
+
 static int connect_within(int fd, const struct sockaddr *to, socklen_t size, uint64_t ms)
 {
     if (!set_blocking(fd, 0))
         return 0;
 #ifdef _WIN32
+    no_syn_retries(fd);
     int started = connect((SOCKET)fd, to, (int)size) == 0 || WSAGetLastError() == WSAEWOULDBLOCK;
 #else
     int started = connect(fd, to, size) == 0 || errno == EINPROGRESS;
