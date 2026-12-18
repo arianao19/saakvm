@@ -29,6 +29,16 @@ jobs:
       - run: make test saakvm saakvm-gui test-mac
       - run: make sanitize
 
+  freebsd:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: vmactions/freebsd-vm@ce0e1b31d546d0c27ad43c9ec18f10bca2487915 # v1.6.1
+        with:
+          usesh: true
+          prepare: pkg install -y gmake
+          run: gmake test && gmake sanitize
+
   windows:
     runs-on: windows-latest
     defaults:
