@@ -101,6 +101,8 @@ static void ownership(void)
     for (size_t i = 0; i < sizeof control / sizeof control[0]; ++i)
         assert(apply(&held, control[i], record, &log));
     assert(log.count == 6);
+    /* Invalid events are refused before anything is injected. */
+    assert(!apply(&held, (Event){KEY_DOWN, 9, 1, 0}, record, &log) && log.count == 6 && !held.keys[9]);
     /* A button that cannot be released fails the release like a key does. */
     assert(apply(&held, (Event){BUTTON_DOWN, 1, 0, 0}, record, &log));
     log.fail = BUTTON_UP;
