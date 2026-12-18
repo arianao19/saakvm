@@ -11,13 +11,6 @@
 /test-ei
 /san-*
 *.o
-/k
+/build/
 .DS_Store
 ._*
-
-# Local notes and scratch space, never published
-/build/
-/STATE.md
-/STATE.md.history.md
-/STATE.md.history.md.lock
-/HANDOFF.md
