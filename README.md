@@ -11,8 +11,8 @@ libraries.
 - Every network connection is authenticated and encrypted: a shared 32-byte key, an X25519
   handshake and XChaCha20-Poly1305 records ([Monocypher](https://monocypher.org)).
 - Backends for Windows (x86, x64, ARM64), macOS (Intel and Apple silicon), Linux on X11,
-  Wayland or the console, FreeBSD and OpenBSD. CI runs the unit tests on Ubuntu 24.04 and
-  macOS 15 (Intel). Tested by hand on Windows XP SP3, Windows 11 (x64), Mac OS X 10.6.8 and
+  Wayland or the console, FreeBSD and OpenBSD. CI runs the unit tests on Ubuntu 24.04,
+  macOS 15 (Intel), FreeBSD and Windows (mingw-w64). Tested by hand on Windows XP SP3, Windows 11 (x64), Mac OS X 10.6.8 and
   macOS 27, FreeBSD 13 and 15, OpenBSD 8.0, and Debian Linux under Xvfb and a headless GNOME
   compositor. Other versions are untested.
 - One `name = value` configuration file, read and written by the command line and the GUIs
