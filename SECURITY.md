@@ -1,7 +1,7 @@
 # Security
 
 Saakvm carries keystrokes, so a flaw in it can leak passwords or let someone type on your
-machines. Reports are welcome and taken seriously.
+machines.
 
 ## Reporting
 
@@ -16,17 +16,19 @@ Please do not open a public issue for a security problem. Expect a first answer 
   session (X25519). A recorded session cannot be decrypted later even with the shared key.
 - Records carry an implicit counter, so replayed, reordered, dropped or reflected records end
   the session.
-- The key file must be a regular file owned by the user and unreadable by others (on Windows:
-  an ACL that admits only the user, SYSTEM and Administrators). Saakvm refuses it otherwise.
+- The key file must be a regular file owned by the user, with no access for group or others
+  (on Windows: an ACL that admits only the user, SYSTEM and Administrators). Saakvm refuses it
+  otherwise.
 
 ## What it does not protect
 
 - Anyone with the key file can act as a server and type on every client. Keep it as you would
   keep an SSH private key.
 - The traffic's timing and volume are visible on the network.
-- A client trusts its server completely: that is the point of the program.
+- A client accepts all input from its server.
 - `saakvm send`, `receive` and `trace` move bare frames over a pipe with no encryption. Use
   them only through a channel that protects itself, such as SSH.
 
 Cryptography comes from Monocypher 4 (vendored in `vendor/`, checked against the release
-checksum), which Cure53 audited in 2020. Saakvm adds no primitives of its own.
+checksum). Cure53 audited an earlier Monocypher version in 2020. Saakvm adds no primitives of
+its own.
