@@ -9,11 +9,9 @@
 #include <assert.h>
 
 #ifdef _WIN32
-int main(void)
-{
-    puts("core tests need fork(); skipped");
-    return 0;
-}
+/* No fork() or pipe(): the client is this program run again, its log an inherited pipe. */
+static HANDLE log_r, start_w;
+static int is_client, log_w = -1;
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -22,10 +20,45 @@ int main(void)
 #include <time.h>
 
 static int is_client, sending, log_w = -1, log_r = -1, start_w = -1;
+#endif
 static char clipboard[64];
 static size_t clipboard_size;
 static int32_t warp_x = -1, warp_y = -1;
 
+#ifdef _WIN32
+static void pause_ms(long ms)
+{
+    Sleep((DWORD)ms);
+}
+
+uint64_t plat_now_ms(void)
+{
+    static LARGE_INTEGER frequency;
+    LARGE_INTEGER now;
+    if (!frequency.QuadPart)
+        QueryPerformanceFrequency(&frequency);
+    QueryPerformanceCounter(&now);
+    uint64_t ticks = (uint64_t)now.QuadPart, rate = (uint64_t)frequency.QuadPart;
+    return ticks / rate * 1000 + ticks % rate * 1000 / rate;
+}
+
+/* What the client logged so far, without waiting for more. */
+static long log_read(char *buf, size_t size)
+{
+    DWORD available = 0, got = 0;
+    if (!PeekNamedPipe(log_r, NULL, 0, NULL, &available, NULL) || !available)
+        return 0;
+    if (!ReadFile(log_r, buf, available < size ? available : (DWORD)size, &got, NULL))
+        return -1;
+    return (long)got;
+}
+
+static void start_client(void)
+{
+    DWORD put = 0;
+    assert(WriteFile(start_w, "", 1, &put, NULL) && put == 1);
+}
+#else
 static void pause_ms(long ms)
 {
     struct timespec t = {ms / 1000, ms % 1000 * 1000000L};
@@ -38,6 +71,18 @@ uint64_t plat_now_ms(void)
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000;
 }
+
+static long log_read(char *buf, size_t size)
+{
+    return (long)read(log_r, buf, size);
+}
+
+static void start_client(void)
+{
+    char go = 1;
+    assert(write(start_w, &go, 1) == 1);  /* the client may start: the server listens */
+}
+#endif
 
 static void log_line(const char *line)
 {
@@ -133,7 +178,7 @@ static void expect(const char *want)
             return;
         }
         capture->tick();
-        ssize_t n = read(log_r, pending + pending_used, sizeof pending - pending_used);
+        long n = log_read(pending + pending_used, sizeof pending - pending_used);
         if (n > 0)
             pending_used += (size_t)n;
         else
@@ -173,7 +218,7 @@ static void quiet(long ms)
         long wait = capture->tick();
         assert(wait >= 0 && wait <= 100);
         slept |= wait;
-        ssize_t n = read(log_r, pending + pending_used, sizeof pending - pending_used);
+        long n = log_read(pending + pending_used, sizeof pending - pending_used);
         if (n > 0)
             pending_used += (size_t)n;
         if (pending_used) {
@@ -334,6 +379,7 @@ static void script(void)
     expect("9 0 0 0");
 }
 
+#ifndef _WIN32
 /* `saakvm send`: what a GUI reads from the pipe while the user toggles forwarding. */
 static void send_script(void)
 {
@@ -357,20 +403,121 @@ static void send_script(void)
     stopped = 1;  /* Ctrl-C: the peer is told to let go */
     assert(capture->tick() < 0);
 }
+#endif
 
 int plat_capture(const Capture *given)
 {
-    char go = 1;
     capture = given;
+#ifndef _WIN32
     if (sending) {
         send_script();
         return 0;
     }
-    assert(write(start_w, &go, 1) == 1);  /* the client may start: the server listens */
+#endif
+    start_client();
     script();
     return 0;
 }
 
+#ifdef _WIN32
+static unsigned free_port(void)
+{
+    SOCKET fd = socket(AF_INET, SOCK_STREAM, 0);
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    int size = sizeof address;
+    assert(fd != INVALID_SOCKET && bind(fd, (struct sockaddr *)&address, size) == 0);
+    assert(getsockname(fd, (struct sockaddr *)&address, &size) == 0);
+    closesocket(fd);
+    return ntohs(address.sin_port);
+}
+
+/* test-core client PORT LOG START PARENT KEY: the client side, started by main below. */
+static int client_main(char **argv)
+{
+    char parent_pid[40], connect_to[32], go;
+    DWORD got = 0;
+    is_client = 1;
+    snprintf(parent_pid, sizeof parent_pid, "SAAKVM_PARENT=%s", argv[5]);
+    assert(_putenv(parent_pid) == 0);
+    log_w = _open_osfhandle((intptr_t)strtoul(argv[3], NULL, 10), 0);
+    assert(log_w >= 0 && _setmode(log_w, _O_BINARY) != -1);
+    assert(ReadFile((HANDLE)(uintptr_t)strtoul(argv[4], NULL, 10), &go, 1, &got, NULL) && got == 1);
+    snprintf(connect_to, sizeof connect_to, "127.0.0.1:%s", argv[2]);
+    char *args[] = {"saakvm", "run", "-f", "NUL", "-m", "client", "-c", connect_to,
+                    "-k", argv[6], "-n", "right-hand-screen", NULL};
+    return saakvm_main(12, args);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 7 && !strcmp(argv[1], "client"))
+        return client_main(argv);
+    WSADATA wsa;
+    assert(WSAStartup(MAKEWORD(2, 2), &wsa) == 0);
+    char dir[MAX_PATH + 32], key[MAX_PATH + 48], port[8], self[MAX_PATH], command[3 * MAX_PATH];
+    DWORD length = GetTempPathA(MAX_PATH, dir);
+    assert(length && length < MAX_PATH);
+    snprintf(dir + length, sizeof dir - length, "saakvm-core-%lu", (unsigned long)GetCurrentProcessId());
+    assert(_mkdir(dir) == 0);
+    snprintf(key, sizeof key, "%s\\key", dir);
+    assert(key_generate(key));
+    snprintf(port, sizeof port, "%u", free_port());
+
+    SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
+    HANDLE log_child, start_child;
+    assert(CreatePipe(&log_r, &log_child, &inherit, 0) && CreatePipe(&start_child, &start_w, &inherit, 0));
+    assert(SetHandleInformation(log_r, HANDLE_FLAG_INHERIT, 0)
+           && SetHandleInformation(start_w, HANDLE_FLAG_INHERIT, 0));
+    length = GetModuleFileNameA(NULL, self, sizeof self);
+    assert(length && length < sizeof self);
+    /* the client stops when we die, as with its GUI: no stray process */
+    snprintf(command, sizeof command, "\"%s\" client %s %lu %lu %lu \"%s\"", self, port,
+             (unsigned long)(uintptr_t)log_child, (unsigned long)(uintptr_t)start_child,
+             (unsigned long)GetCurrentProcessId(), key);
+    STARTUPINFOA startup;
+    memset(&startup, 0, sizeof startup);
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION child;
+    /* Its own process group, so a Ctrl-Break reaches it alone. */
+    assert(CreateProcessA(NULL, command, NULL, NULL, TRUE, CREATE_NEW_PROCESS_GROUP, NULL, NULL,
+                          &startup, &child));
+    CloseHandle(log_child);
+    CloseHandle(start_child);
+    CloseHandle(child.hThread);
+
+    char *argv_server[] = {"saakvm", "run", "-f", "NUL", "-m", "server", "-l", port, "-k", key,
+                           "-s", "right-hand-screen 1 0", "-s", "up 0 -1", "-s", "left -1 0", "-s", "down 0 1", NULL};
+    int stdin_open = _get_osfhandle(STDIN_FILENO) != -1;
+    assert(saakvm_main(18, argv_server) == 0);
+    assert(!stdin_open || _get_osfhandle(STDIN_FILENO) != -1);  /* only its own sockets were closed */
+    assert(server.client[0].fd < 0);  /* the server dropped its client on the way out */
+    for (int i = 0; i < KEY_SIZE; ++i)
+        assert(!server.psk[i]);
+    puts("skipped: descriptor limit checks; Windows has no RLIMIT_NOFILE");
+    stopped = 0;
+
+    /* A stopped service (Ctrl-Break, as Ctrl-C from the GUI): the client ends cleanly, and soon. */
+    DWORD status = 1;
+    assert(GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, child.dwProcessId));
+    int done = WaitForSingleObject(child.hProcess, 3000) == WAIT_OBJECT_0;
+    if (!done) {
+        TerminateProcess(child.hProcess, 1);
+        WaitForSingleObject(child.hProcess, INFINITE);
+    }
+    assert(done && GetExitCodeProcess(child.hProcess, &status) && status == 0);
+    CloseHandle(child.hProcess);
+    CloseHandle(log_r);
+    CloseHandle(start_w);
+    puts("skipped: saakvm send and receive; Windows builds have no stdio modes");
+
+    unlink(key);
+    _rmdir(dir);
+    puts("core server/client tests passed");
+    return 0;
+}
+#else
 static unsigned free_port(void)
 {
     int fd = socket(AF_INET, SOCK_STREAM, 0);
