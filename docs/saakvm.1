@@ -29,7 +29,9 @@ captures the keyboard and mouse of one computer, the server,
 and moves them to other computers, the clients,
 when the pointer crosses the edge of the server's screen.
 Text copied on one machine can be pasted on the machine the pointer moves to.
-All traffic is encrypted and authenticated with a key shared by every machine.
+Network traffic between server and clients is encrypted and authenticated
+with a key shared by every machine;
+the pipe commands below are not.
 .Pp
 The commands are:
 .Bl -tag -width keygen
@@ -134,7 +136,7 @@ pair per line, using the keys above.
 Lines starting with
 .Ql #
 are comments.
-Unknown or repeated keys, invalid values, and lines longer than 1 KB
+Unknown or repeated keys, invalid values, and lines longer than 1279 bytes
 are errors reported with their line number.
 Nothing is expanded or executed.
 .Bd -literal -offset indent

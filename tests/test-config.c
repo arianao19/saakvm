@@ -61,6 +61,16 @@ int main(void)
     longline[sizeof longline - 1] = '\0';
     assert(!parse(&c, longline));
 
+    /* The limit the manual states: 1279 bytes per line, line ending included. */
+    memset(longline, 'a', sizeof longline);
+    longline[0] = '#';
+    memcpy(longline + 1278, "\nmode = client\n", 16);
+    assert(parse(&c, longline) && c.mode == MODE_CLIENT);
+    memcpy(longline + 1278, "a\nmode = client\n", 17);
+    assert(!parse(&c, longline));
+    longline[1279] = '\0';  /* a last line without a newline */
+    assert(parse(&c, longline));
+
     /* Layout: place, move, swap cells through moves, remove. */
     assert(parse(&c, "mode = server\nkey = k\nscreen = a 1 0\nscreen = b -1 0\nscreen = a 0 1\n"
                      "screen = c 1 0\nscreen = b\n") && !config_check(&c));
