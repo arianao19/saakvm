@@ -1174,6 +1174,17 @@ static int save_config(const Config *config, const char *path)
         unlink(tmp);
         return 0;
     }
+#ifndef _WIN32
+    /* The rename survives a crash only once the directory is on disk too. Some file
+     * systems cannot fsync a directory (EINVAL); the file itself is already synced. */
+    int dfd = open(!slash ? "." : slash == dir ? "/" : dir, O_RDONLY);
+    if (dfd >= 0) {
+        ok = fsync(dfd) == 0 || errno == EINVAL;
+        close(dfd);
+        if (!ok)
+            return 0;
+    }
+#endif
     return 1;
 }
 
