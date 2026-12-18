@@ -93,6 +93,9 @@ int main(void)
     assert(!config_read(&c, dir, ".", err));
     fclose(dir);
     fclose(err);
+#else
+    assert(!fopen(".", "r"));
+    puts("skipped: config read from a directory; Windows fopen() cannot open one");
 #endif
 
     /* Layout: place, move, swap cells through moves, remove. */

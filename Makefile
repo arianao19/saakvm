@@ -49,10 +49,10 @@ test-keymap: tests/test-keymap.c src/keymap.c src/keymap.h
 # core.c is #included by the test, which stands in for the platform layer.
 CORE_LIBS = src/config.c src/keymap.c src/wire.c src/net.c vendor/monocypher.c
 test-core: tests/test-core.c $(CORE) $(CORE_H)
-	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-core.c $(CORE_LIBS)
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-core.c $(CORE_LIBS) $(LDLIBS)
 
 test-net: tests/test-net.c src/net.c src/wire.c vendor/monocypher.c src/net.h src/wire.h vendor/monocypher.h
-	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-net.c src/net.c src/wire.c vendor/monocypher.c
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-net.c src/net.c src/wire.c vendor/monocypher.c $(LDLIBS)
 
 # Needs libei-dev and libeis-dev: ei.c against a scripted compositor.
 test-ei: tests/test-ei.c src/ei.c src/ei.h src/portal.c src/portal.h src/keymap.c src/wire.h src/plat.h

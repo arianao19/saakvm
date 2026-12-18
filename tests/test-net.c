@@ -17,6 +17,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <aclapi.h>
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -390,26 +391,397 @@ static void socket_stall(void)
     Session s;
     DWORD before = GetTickCount();
     assert(net_accept(listener, psk, &s) < 0);
-    assert(GetTickCount() - before >= 1800);
+    DWORD elapsed = GetTickCount() - before;
+    assert(elapsed >= 1800 && elapsed < 5000);  /* gives up at the 2 s deadline, not later */
     crypto_wipe(psk, KEY_SIZE);
     closesocket(client);
     net_close(listener);
 }
 
+/* socketpair() stand-in: a connected loopback TCP pair. */
+static void tcp_pair(int sv[2])
+{
+    char port[8];
+    int listener = listen_any(port);
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_port = htons((unsigned short)atoi(port));
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    assert(client != INVALID_SOCKET && connect(client, (struct sockaddr *)&address, sizeof address) == 0);
+    SOCKET server = accept((SOCKET)listener, NULL, NULL);
+    assert(server != INVALID_SOCKET);
+    net_close(listener);
+    sv[0] = (int)client;
+    sv[1] = (int)server;
+}
+
+/* A peer that dies mid-handshake fails it at once, not at the 2-second deadline. */
+static void socket_peer_dies(void)
+{
+    uint8_t psk[KEY_SIZE];
+    assert(random_bytes(psk, KEY_SIZE));
+    for (int server = 0; server <= 1; ++server) {
+        int sv[2];
+        tcp_pair(sv);
+        char partial[20] = {0};
+        assert(send((SOCKET)sv[1], partial, sizeof partial, 0) == sizeof partial);
+        net_close(sv[1]);
+        Session s;
+        DWORD before = GetTickCount();
+        assert(!handshake(sv[0], psk, &s, server));
+        assert(GetTickCount() - before < 1000);
+        net_close(sv[0]);
+    }
+    crypto_wipe(psk, KEY_SIZE);
+}
+
+/* A reader that stops draining: sends fail instead of blocking, then data and EOF still arrive. */
+static void socket_backpressure(void)
+{
+    int sv[2];
+    tcp_pair(sv);
+    assert(net_nonblocking(sv[0]) && net_nonblocking(sv[1]));
+    uint8_t record[RECORD_SIZE] = {0}, in[RECORD_SIZE];
+    assert(net_recv(sv[1], in, sizeof in) == 0);
+    long sent = 0;
+    while (net_send_now(sv[0], record, sizeof record))
+        assert(++sent < 1000000);
+    assert(sent > 0);
+    assert(net_send_some(sv[0], record, sizeof record) == 0);
+    assert(net_recv(sv[1], in, sizeof in) == RECORD_SIZE);
+    net_close(sv[0]);
+    /* Unlike a local socket, TCP may still be carrying the rest: an empty read means wait. */
+    long n;
+    for (int idle = 0; (n = net_recv(sv[1], in, sizeof in)) >= 0 && idle < 5000; idle += !n)
+        if (!n)
+            Sleep(1);
+    assert(n == -1);
+    net_close(sv[1]);
+}
+
+/* Writes buf in three pieces 150 ms apart, as a slow link may deliver it: well inside the
+ * 2-second handshake deadline, but only if the deadline clock runs at the right rate. */
+static void write_pieces(int fd, const uint8_t *buf, size_t size)
+{
+    size_t cut[] = {0, size / 3, size / 2, size};
+    for (int i = 0; i < 3; ++i) {
+        int piece = (int)(cut[i + 1] - cut[i]);
+        assert(send((SOCKET)fd, (const char *)buf + cut[i], piece, 0) == piece);
+        Sleep(150);
+    }
+}
+
+typedef struct {
+    int fd, server;
+    const uint8_t *psk;
+} Pieces;
+
+static DWORD WINAPI pieces_peer(LPVOID data)
+{
+    const Pieces *p = data;
+    Ephemeral e;
+    Session s;
+    uint8_t in[48], own[TAG_SIZE], peer[TAG_SIZE], out[48];
+    assert(ephemeral_make(&e));
+    if (p->server) {  /* the peer is a client */
+        write_pieces(p->fd, e.pub, 32);
+        assert(recv_all(p->fd, in, 48));
+        assert(session_derive(&s, own, peer, p->psk, &e, in, 0));
+        assert(crypto_verify16(in + 32, peer) == 0);
+        write_pieces(p->fd, own, TAG_SIZE);
+    } else {
+        assert(recv_all(p->fd, in, 32));
+        assert(session_derive(&s, own, peer, p->psk, &e, in, 1));
+        memcpy(out, e.pub, 32);
+        memcpy(out + 32, own, TAG_SIZE);
+        write_pieces(p->fd, out, 48);
+        assert(recv_all(p->fd, in, TAG_SIZE) && crypto_verify16(in, peer) == 0);
+    }
+    return 0;
+}
+
+/* The handshake waits for the rest of a message that arrives in pieces, in both roles. */
+static void socket_pieces(void)
+{
+    uint8_t psk[KEY_SIZE];
+    assert(random_bytes(psk, KEY_SIZE));
+    for (int server = 0; server <= 1; ++server) {
+        int sv[2];
+        tcp_pair(sv);
+        Pieces peer = {sv[1], server, psk};
+        HANDLE thread = CreateThread(NULL, 0, pieces_peer, &peer, 0, NULL);
+        assert(thread);
+        Session s;
+        assert(handshake(sv[0], psk, &s, server));
+        assert(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+        CloseHandle(thread);
+        net_close(sv[0]);
+        net_close(sv[1]);
+    }
+    crypto_wipe(psk, KEY_SIZE);
+}
+
+/* FD_CLOEXEC stand-in: a started program must not inherit the socket. */
+static int cloexec_set(int fd)
+{
+    DWORD flags;
+    return GetHandleInformation((HANDLE)(SOCKET)fd, &flags) && !(flags & HANDLE_FLAG_INHERIT);
+}
+
+/* Winsock cannot report a socket's blocking mode; a read with nothing pending shows it. */
+static int read_blocks(int fd)
+{
+    DWORD timeout = 100;
+    char byte;
+    assert(setsockopt((SOCKET)fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof timeout) == 0);
+    int n = recv((SOCKET)fd, &byte, 1, MSG_PEEK);
+    int error = WSAGetLastError();
+    timeout = 0;
+    assert(setsockopt((SOCKET)fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&timeout, sizeof timeout) == 0);
+    assert(n == SOCKET_ERROR && (error == WSAETIMEDOUT || error == WSAEWOULDBLOCK));
+    return error == WSAETIMEDOUT;
+}
+
+/* Can this host listen on IPv6 and take IPv4 on the same socket? Not with IPv6 turned off. */
+static int dual_stack(void)
+{
+    struct sockaddr_in6 any;  /* all zero: in6addr_any */
+    memset(&any, 0, sizeof any);
+    any.sin6_family = AF_INET6;
+    SOCKET fd = socket(AF_INET6, SOCK_STREAM, 0);
+    DWORD zero = 0;
+    int ok = fd != INVALID_SOCKET
+        && setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, (const char *)&zero, sizeof zero) == 0
+        && bind(fd, (struct sockaddr *)&any, sizeof any) == 0;
+    if (fd != INVALID_SOCKET)
+        closesocket(fd);
+    return ok;
+}
+
+/* Reads one whole message the way the server does: poll, then nonblocking reads. */
+static void poll_read(int fd, uint8_t *buf, size_t size)
+{
+    size_t used = 0;
+    for (int i = 0; used < size; ++i) {
+        int fds[1] = {fd};
+        uint8_t ready[1];
+        assert(i < 500 && net_poll(fds, 1, ready));
+        long n = ready[0] ? net_recv(fd, buf + used, size - used) : 0;
+        assert(n >= 0);
+        used += (size_t)n;
+        if (!n)
+            Sleep(10);
+    }
+}
+
+typedef struct {
+    const char *port;
+    const uint8_t *psk;
+    int right;
+} Dial;
+
+static DWORD WINAPI dial_tcp(LPVOID data)
+{
+    const Dial *d = data;
+    Session s;
+    int fd = net_connect("127.0.0.1", d->port, d->psk, &s);
+    assert(fd >= 0 && cloexec_set(fd));
+    uint8_t frame[FRAME_SIZE], record[RECORD_SIZE];
+    encode(frame, (Event){KEY_DOWN, 9, 0, 0});
+    assert(seal(&s, record, frame) && send_all(fd, record, RECORD_SIZE));
+    assert(recv_all(fd, record, RECORD_SIZE) && open_record(&s, frame, record));
+    Event e;
+    assert(decode(&e, frame) && e.kind == PING);
+    assert(read_blocks(fd));  /* the server sends nothing more until we are gone */
+    net_close(fd);
+    return 0;
+}
+
+static DWORD WINAPI dial_named(LPVOID data)
+{
+    const Dial *d = data;
+    uint8_t key[KEY_SIZE];
+    memcpy(key, d->psk, KEY_SIZE);
+    key[0] ^= (uint8_t)!d->right;
+    Session c;
+    int c_fd = net_connect("localhost", d->port, key, &c);
+    assert(d->right ? c_fd >= 0 : c_fd < 0);
+    if (c_fd >= 0)
+        net_close(c_fd);
+    return 0;
+}
+
+/* The TCP path as the server and client run it: listen on every address, connect, the
+ * nonblocking server-side handshake (accept, poll, answer), then a record each way. */
+static void socket_tcp(void)
+{
+    uint8_t psk[KEY_SIZE];
+    assert(random_bytes(psk, KEY_SIZE));
+    int listener = net_listen("0");
+    assert(listener >= 0 && cloexec_set(listener) && net_nonblocking(listener));
+    struct sockaddr_storage address;
+    int size = sizeof address;
+    assert(getsockname((SOCKET)listener, (struct sockaddr *)&address, &size) == 0);
+    /* Here SO_REUSEADDR would let another program take the port: the listener holds it alone. */
+    BOOL exclusive = FALSE;
+    int exclusive_size = sizeof exclusive;
+    assert(getsockopt((SOCKET)listener, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, (char *)&exclusive, &exclusive_size) == 0
+           && exclusive);
+    /* Every address, so other computers reach it; both families where the host can. */
+    if (address.ss_family == AF_INET6) {
+        struct in6_addr any;
+        memset(&any, 0, sizeof any);
+        assert(!memcmp(&((struct sockaddr_in6 *)&address)->sin6_addr, &any, sizeof any));
+    } else {
+        assert(!dual_stack());
+        assert(((struct sockaddr_in *)&address)->sin_addr.s_addr == htonl(INADDR_ANY));
+    }
+    char port[8];  /* both families keep the port at the same offset */
+    snprintf(port, sizeof port, "%u", (unsigned)ntohs(((struct sockaddr_in *)&address)->sin_port));
+    assert(net_listen(port) < 0);  /* in use stays in use */
+
+    int lfds[1] = {listener};
+    uint8_t ready[1] = {1};
+    assert(net_poll(lfds, 1, ready) && !ready[0]);
+    Dial dial = {port, psk, 1};
+    HANDLE thread = CreateThread(NULL, 0, dial_tcp, &dial, 0, NULL);
+    assert(thread);
+    for (int i = 0; i < 500 && !ready[0]; ++i) {
+        Sleep(10);
+        assert(net_poll(lfds, 1, ready));
+    }
+    assert(ready[0]);
+    int fd = net_accept_socket(listener);
+    assert(fd >= 0 && cloexec_set(fd));
+    uint8_t in[48], reply[48], tag[TAG_SIZE], frame[FRAME_SIZE];
+    Session s;
+    Event e;
+    poll_read(fd, in, 32);
+    assert(handshake_answer(&s, tag, reply, psk, in) && net_send_now(fd, reply, sizeof reply));
+    poll_read(fd, in, TAG_SIZE);
+    assert(crypto_verify16(in, tag) == 0);
+    poll_read(fd, in, RECORD_SIZE);
+    assert(!read_blocks(fd));  /* nonblocking; the client now waits for our reply */
+    assert(open_record(&s, frame, in) && decode(&e, frame) && e.kind == KEY_DOWN && e.code == 9);
+    encode(frame, (Event){PING, 0, 0, 0});
+    assert(seal(&s, in, frame) && net_send_now(fd, in, RECORD_SIZE));
+    assert(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+    CloseHandle(thread);
+    net_close(fd);
+
+    /* The blocking accept with its handshake: a wrong key fails, the right one by name works. */
+    u_long blocking = 0;
+    assert(ioctlsocket((SOCKET)listener, FIONBIO, &blocking) == 0);
+    for (int right = 0; right <= 1; ++right) {
+        Dial named = {port, psk, right};
+        thread = CreateThread(NULL, 0, dial_named, &named, 0, NULL);
+        assert(thread);
+        fd = net_accept(listener, psk, &s);
+        assert(right ? fd >= 0 && cloexec_set(fd) : fd < 0);
+        if (fd >= 0)
+            net_close(fd);
+        assert(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+        CloseHandle(thread);
+    }
+
+    /* A closed port is refused at once, not after the connect timeout, and leaves no socket
+     * behind: a client retries in a loop for as long as the server is down. */
+    net_close(listener);
+    DWORD handles, handles_after;
+    assert(GetProcessHandleCount(GetCurrentProcess(), &handles));
+    DWORD before = GetTickCount();
+    assert(net_connect("127.0.0.1", port, psk, &s) < 0);
+    DWORD elapsed = GetTickCount() - before;
+    assert(GetProcessHandleCount(GetCurrentProcess(), &handles_after));
+    /* Windows retries a refused SYN twice (about 2 s): slower than elsewhere, still inside CONNECT_MS. */
+    assert(elapsed < 3000);
+    assert(handles_after == handles);
+    crypto_wipe(psk, KEY_SIZE);
+}
+
+/* A peer that has gone away (here: reset) fails the send. */
+static void socket_closed_peer(void)
+{
+    int sv[2];
+    tcp_pair(sv);
+    struct linger reset = {1, 0};
+    assert(setsockopt((SOCKET)sv[1], SOL_SOCKET, SO_LINGER, (const char *)&reset, sizeof reset) == 0);
+    net_close(sv[1]);
+    uint8_t record[RECORD_SIZE] = {0};
+    assert(!send_all(sv[0], record, sizeof record));
+    net_close(sv[0]);
+}
+
+/* chmod 0644 stand-in: let Everyone read the file too. */
+static void share_with_everyone(const char *path)
+{
+    BYTE everyone[SECURITY_MAX_SID_SIZE];
+    DWORD size = sizeof everyone;
+    assert(CreateWellKnownSid(WinWorldSid, NULL, everyone, &size));
+    PACL old = NULL, acl = NULL;
+    PSECURITY_DESCRIPTOR sd = NULL;
+    assert(GetNamedSecurityInfoA(path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, &old, NULL, &sd)
+           == ERROR_SUCCESS);
+    EXPLICIT_ACCESS_A access;
+    memset(&access, 0, sizeof access);
+    access.grfAccessPermissions = GENERIC_READ;
+    access.grfAccessMode = GRANT_ACCESS;
+    access.grfInheritance = NO_INHERITANCE;
+    access.Trustee.TrusteeForm = TRUSTEE_IS_SID;
+    access.Trustee.TrusteeType = TRUSTEE_IS_WELL_KNOWN_GROUP;
+    access.Trustee.ptstrName = (LPSTR)everyone;
+    assert(SetEntriesInAclA(1, &access, old, &acl) == ERROR_SUCCESS);
+    assert(SetNamedSecurityInfoA((LPSTR)path, SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, NULL, NULL, acl, NULL)
+           == ERROR_SUCCESS);
+    LocalFree(acl);
+    LocalFree(sd);
+}
+
+typedef BOOLEAN (WINAPI *MakeLink)(LPCSTR, LPCSTR, DWORD);
+
 static void keyfile(void)
 {
-    char dir[MAX_PATH], path[MAX_PATH + 16], short_path[MAX_PATH + 16];
+    char dir[MAX_PATH], path[MAX_PATH + 16], short_path[MAX_PATH + 32];
+    char real[MAX_PATH + 32], link[MAX_PATH + 32], fifo[64];
     DWORD length = GetTempPathA(MAX_PATH, dir);
     assert(length && length < MAX_PATH);
     snprintf(path, sizeof path, "%ssaakvm-key-%lu", dir, (unsigned long)GetCurrentProcessId());
     snprintf(short_path, sizeof short_path, "%s.short", path);
+    snprintf(real, sizeof real, "%s.real", path);
+    snprintf(link, sizeof link, "%s.link", path);
     uint8_t psk[KEY_SIZE];
     assert(key_generate(path) == 1);
     assert(key_generate(path) == 0);
     assert(key_load(psk, path) == 1);
+    uint8_t written[KEY_SIZE + 1];  /* the key is the file's 32 bytes, read back whole */
+    FILE *file = fopen(path, "rb");
+    assert(file && fread(written, 1, sizeof written, file) == KEY_SIZE && !memcmp(written, psk, KEY_SIZE));
+    fclose(file);
+
+    share_with_everyone(path);
+    assert(key_load(psk, path) == 0);
+
+    assert(key_generate(real) == 1);
+    /* Creating a link takes Developer Mode or an elevated account; Vista and later only. */
+    MakeLink make_link = (MakeLink)(void (*)(void))GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                                                    "CreateSymbolicLinkA");
+    if (make_link && (make_link(link, real, 2 /* ALLOW_UNPRIVILEGED_CREATE */) || make_link(link, real, 0)))
+        assert(key_load(psk, link) == 0);
+    else
+        puts("skipped: key file behind a symbolic link; this account cannot create one");
+
+    /* The FIFO stand-in: a named pipe is refused, not waited on. */
+    snprintf(fifo, sizeof fifo, "\\\\.\\pipe\\saakvm-key-%lu", (unsigned long)GetCurrentProcessId());
+    HANDLE pipe = CreateNamedPipeA(fifo, PIPE_ACCESS_DUPLEX, PIPE_TYPE_BYTE | PIPE_WAIT, 1, 64, 64, 0, NULL);
+    assert(pipe != INVALID_HANDLE_VALUE);
+    assert(key_load(psk, fifo) == 0);
+    CloseHandle(pipe);
     /* CR LF and Ctrl-Z would be mangled by a text-mode read. */
     uint8_t binary[KEY_SIZE] = {'\r', '\n', 0x1A, '\n'};
-    FILE *file = fopen(short_path, "wb");
+    assert(key_generate(short_path) == 1);  /* private like a key; its bytes are replaced below */
+    file = fopen(short_path, "wb");
     assert(file && fwrite(binary, 1, KEY_SIZE, file) == KEY_SIZE && fclose(file) == 0);
     assert(key_load(psk, short_path) == 1 && memcmp(psk, binary, KEY_SIZE) == 0);
     file = fopen(short_path, "wb");
@@ -419,6 +791,8 @@ static void keyfile(void)
     crypto_wipe(psk, KEY_SIZE);
     remove(path);
     remove(short_path);
+    remove(link);
+    remove(real);
 }
 #else
 static void socket_roundtrip(void)
@@ -842,13 +1216,11 @@ int main(void)
     socket_roundtrip();
     socket_wrong_psk();
     socket_stall();
-#ifndef _WIN32
     socket_peer_dies();
     socket_backpressure();
     socket_pieces();
     socket_tcp();
     socket_closed_peer();
-#endif
     keyfile();
     puts("net transport tests passed");
     return 0;
