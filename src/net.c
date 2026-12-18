@@ -210,6 +210,10 @@ int key_load(uint8_t psk[KEY_SIZE], const char *path)
 #ifdef O_NOFOLLOW
     flags |= O_NOFOLLOW;
 #endif
+#ifdef O_NONBLOCK
+    /* A FIFO swapped in after lstat would block open; fstat below rejects it. */
+    flags |= O_NONBLOCK;
+#endif
     int fd = open(path, flags);
     if (fd < 0)
         return 0;
