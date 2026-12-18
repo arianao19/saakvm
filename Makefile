@@ -26,6 +26,11 @@ sanitize:
 	./san-config
 	./san-fuzz
 
+# Vendored Monocypher against the hashes in vendor/README.
+vendor-check:
+	cd vendor && if command -v sha256sum >/dev/null; then c=sha256sum; else c='shasum -a 256'; fi; \
+	    grep '  monocypher\.[ch]$$' README | $$c -c -
+
 test-config: tests/test-config.c src/config.c src/config.h
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-config.c src/config.c
 
