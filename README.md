@@ -12,7 +12,7 @@ libraries.
   handshake and XChaCha20-Poly1305 records ([Monocypher](https://monocypher.org)).
 - Backends for Windows (x86, x64, ARM64), macOS (Intel and Apple silicon), Linux on X11,
   Wayland or the console, FreeBSD and OpenBSD. CI runs the unit tests on Ubuntu 24.04 and
-  macOS 15 (Intel). Tested by hand on Windows XP SP3 and 11, Mac OS X 10.6.8 and macOS 27,
+  macOS 15 (Intel). Tested by hand on Windows XP SP3, Mac OS X 10.6.8 and macOS 27,
   FreeBSD 13 and 15, OpenBSD 8.0, and Debian Linux under Xvfb and a headless GNOME
   compositor. Other versions are untested.
 - One `name = value` configuration file, read and written by the command line and the GUIs
@@ -121,11 +121,9 @@ docs/       manual page, protocol
 ## Limits
 
 - Text clipboard only (UTF-8, up to 256 KB). No file transfer.
-- Not tested yet: Windows on ARM64, monitors with mixed DPI, the real GNOME consent dialog
+- Not tested yet: Windows 11, Windows on ARM64, monitors with mixed DPI, the real GNOME consent dialog
   for the InputCapture portal, networks with packet loss, links slower than a home VPN,
   sleep and wake, and keyboard layouts other than US.
-- A Linux server with 200 clients on two other machines, one wired and one on
-  Wi-Fi, used about 3 MB of memory and 0.3 s of CPU per idle minute.
 - Wi-Fi adds latency spikes. Measured from the server's input to the client's pointer moving,
   over three rounds of 3000 moves on one home network, a wired client answered in about 1 ms
   (1.3 to 1.8 ms at the 99th percentile), a Wi-Fi client in about 5 ms (33 to 38 ms at the
