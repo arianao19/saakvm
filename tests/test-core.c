@@ -528,7 +528,7 @@ static int dial(unsigned port, int small)
     memset(&address, 0, sizeof address);
     address.sin_family = AF_INET;
     address.sin_port = htons((unsigned short)port);
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_addr.s_addr = htonl(0x7f000001); /* 127.0.0.1; FreeBSD hides INADDR_LOOPBACK */
     int fd = (int)socket(AF_INET, SOCK_STREAM, 0), size = 4096, one = 1;
     assert(fd >= 0 && setsockopt(SOCK(fd), IPPROTO_TCP, TCP_NODELAY, (const char *)&one, sizeof one) == 0);
     assert(!small || setsockopt(SOCK(fd), SOL_SOCKET, SO_RCVBUF, (const char *)&size, sizeof size) == 0);
@@ -999,7 +999,7 @@ static void open_link(void)
     struct sockaddr_in address;
     memset(&address, 0, sizeof address);
     address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    address.sin_addr.s_addr = htonl(0x7f000001); /* 127.0.0.1; FreeBSD hides INADDR_LOOPBACK */
     addr_size size = sizeof address;
     int listener = (int)socket(AF_INET, SOCK_STREAM, 0);
     assert(listener >= 0 && bind(SOCK(listener), (struct sockaddr *)&address, size) == 0);

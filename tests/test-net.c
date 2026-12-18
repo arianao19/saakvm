@@ -1217,7 +1217,8 @@ static int loopback_listener(int backlog, struct sockaddr_in *address, char port
     int listener = socket(AF_INET, SOCK_STREAM, 0);
     memset(address, 0, sizeof *address);
     address->sin_family = AF_INET;
-    address->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    /* 127.0.0.1: FreeBSD hides INADDR_LOOPBACK under _POSIX_C_SOURCE. */
+    address->sin_addr.s_addr = htonl(0x7f000001);
     socklen_t size = sizeof *address;
     assert(listener >= 0 && bind(listener, (struct sockaddr *)address, size) == 0 && listen(listener, backlog) == 0);
     assert(getsockname(listener, (struct sockaddr *)address, &size) == 0);
