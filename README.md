@@ -12,7 +12,8 @@ libraries.
   handshake and XChaCha20-Poly1305 records ([Monocypher](https://monocypher.org)).
 - Backends for Windows (x86, x64, ARM64), macOS (Intel and Apple silicon), Linux on X11,
   Wayland or the console, FreeBSD and OpenBSD. CI runs the unit tests on Ubuntu 24.04,
-  macOS 15 (Intel), FreeBSD and Windows (mingw-w64). Tested by hand on Windows XP SP3, Windows 11 (x64), Mac OS X 10.6.8 and
+  macOS 15 (Intel), FreeBSD, Windows x64 (mingw-w64) and Windows 11 on ARM64 (clang, built
+  there). Tested by hand on Windows XP SP3, Windows 11 (x64), Mac OS X 10.6.8 and
   macOS 27, FreeBSD 13 and 15, OpenBSD 8.0, and Debian Linux under Xvfb and a headless GNOME
   compositor. Other versions are untested.
 - One `name = value` configuration file, read and written by the command line and the GUIs
@@ -38,6 +39,7 @@ The core needs a C99 compiler and `make`. Each platform builds one backend:
 | Linux on Wayland or the console | `make evdev` | nothing at build time |
 | Windows (cross) | `make win32 win64 gui-win32 gui-win64` | mingw-w64 |
 | Windows on ARM64 (cross) | `make win-arm64 gui-win-arm64` | llvm-mingw |
+| Windows on ARM64 (native) | `make win-arm64 gui-win-arm64 ARM64_CC=clang` | MSYS2 CLANGARM64 |
 
 Optional GUIs for Linux and the BSDs: `make saakvm-gui-x11` (libX11) and
 `make saakvm-gui-wayland` (libwayland-client 1.20+, libxkbcommon). Install with
@@ -99,9 +101,9 @@ locally and sends each event as a 12-byte frame: a version byte, a kind, a 16-bi
 32-bit values, big-endian. Keys travel as USB HID usages, so every operating system maps them
 the same way. Each frame is sealed into a 28-byte record. See [docs/protocol.md](docs/protocol.md).
 
-Clients release every held key and button when the stream stalls for one second, and drop the
-session after five. They reconnect on their own. A client that stops reading is disconnected
-rather than allowed to block the server.
+Clients release every held key and button when the stream stalls for one second, also inside
+a record, and drop the session after five. They reconnect on their own. A client that stops
+reading is disconnected rather than allowed to block the server.
 
 The core (`core.c`, `config.c`, `net.c`, `wire.c`, `keymap.c`) uses POSIX.1-2008, and on
 Windows Winsock and a few Win32 calls. Input and windows are not in POSIX, so each platform's capture and injection live in
@@ -125,9 +127,16 @@ docs/       manual page, protocol
   client: pointer crossing, typing, and clipboard from Windows to macOS, by hand. As a server:
   pointer crossing and clipboard both ways, driven by `SendInput` mouse moves instead of a
   physical mouse. The 32-bit and GUI builds, and release of held keys, were not tested there.
-- Not tested yet: Windows on ARM64, monitors with mixed DPI, the real GNOME consent dialog
-  for the InputCapture portal, networks with packet loss, links slower than a home VPN,
-  sleep and wake, and keyboard layouts other than US.
+- Windows on ARM64 runs the unit tests, including a server and client over loopback, in CI.
+  Its backend and GUI were not tried with a real keyboard, mouse or desktop.
+- Bad networks are tested only through a proxy in `tests/test-core.c`: 20 to 60 ms of delay,
+  64 KB/s for input and 128 KB/s for the clipboard, writes cut at any byte, stalls of 200 ms
+  to 2 s as TCP shows a resent segment, a 5-second dead route, and a reset inside a record.
+  No real lossy network was tried.
+- A clipboard takes 3.5 times its size on the wire, and input sent after it waits behind it:
+  the longest text takes about 7 seconds at 128 KB/s.
+- Not tested yet: monitors with mixed DPI, the real GNOME consent dialog for the InputCapture
+  portal, sleep and wake, and keyboard layouts other than US.
 - Wi-Fi adds latency spikes. Measured from the server's input to the client's pointer moving,
   over three rounds of 3000 moves on one home network, a wired client answered in about 1 ms
   (1.3 to 1.8 ms at the 99th percentile), a Wi-Fi client in about 5 ms (33 to 38 ms at the
