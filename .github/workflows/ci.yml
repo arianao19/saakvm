@@ -53,3 +53,21 @@ jobs:
           install: make mingw-w64-ucrt-x86_64-gcc
       # The release flags (XP API level); Winsock and the ACL calls link after the sources.
       - run: make test CC=gcc CPPFLAGS=-D_WIN32_WINNT=0x0501 LDLIBS='-lws2_32 -ladvapi32'
+
+  windows-arm64:
+    runs-on: windows-11-arm
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: msys2/setup-msys2@44f5200f40cc9c28b5d3fdc83540783f92d61f5e # v2.35.0
+        with:
+          msystem: CLANGARM64
+          update: false
+          install: make mingw-w64-clang-aarch64-clang
+      # The win-arm64 release flags (Windows 10 API level), natively on ARM64.
+      - run: make test CC=clang CPPFLAGS=-D_WIN32_WINNT=0x0A00 LDLIBS='-lws2_32 -ladvapi32'
+      - run: make win-arm64 gui-win-arm64 ARM64_CC=clang
+      - run: llvm-readobj --file-headers test-core.exe saakvm-arm64.exe saakvm-gui-arm64.exe | grep 'Machine:'
+      - run: ./saakvm-arm64.exe version

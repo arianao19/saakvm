@@ -1414,7 +1414,7 @@ int main(int argc, char **argv)
     snprintf(port, sizeof port, "%u", free_port());
 
     SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
-    HANDLE log_child, start_child;
+    HANDLE log_child = NULL, start_child = NULL;  /* clang: a failed first CreatePipe skips the second */
     assert(CreatePipe(&log_r, &log_child, &inherit, 0) && CreatePipe(&start_child, &start_w, &inherit, 0));
     assert(SetHandleInformation(log_r, HANDLE_FLAG_INHERIT, 0)
            && SetHandleInformation(start_w, HANDLE_FLAG_INHERIT, 0));
