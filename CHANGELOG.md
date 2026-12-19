@@ -6,6 +6,19 @@ the configuration file may change between minor versions; such changes are liste
 
 ## [Unreleased]
 
+### Fixed
+
+- A client whose stream stalls inside a record, as when TCP resends a lost segment, releases
+  held keys after 1 second and keeps the session for 5, as for any other silence. It used to
+  drop the session after 1 second.
+- On links slower than about 180 KB/s the server dropped a client as silent while the client
+  received a long clipboard, and sent the text again after each reconnect. The client now sends
+  a PING each second while frames arrive.
+- A server whose socket to a client was full dropped that client at its next record, though
+  the client was reading. Windows fills the socket in one send of a whole clipboard, so a
+  Windows server dropped any client on a slow link after sending it a long text. The record
+  now waits in the queue.
+
 ### Changed
 
 - On Windows 8 and later a client sees a closed server port at once, not after the 2 seconds

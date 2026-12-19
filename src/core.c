@@ -250,15 +250,18 @@ static int report(void *context, Event input)
 }
 #endif
 
+/* A record (or a stdio frame) read in part: TCP may hold its rest back for a retransmission. */
+static uint8_t partial[RECORD_SIZE];
+static size_t partial_used;
+
 /* Before the first frame, wait for a peer without a deadline; the watchdog starts at its first byte. */
 static int read_frame(uint8_t out[FRAME_SIZE], int idle)
 {
     int fd = link_fd >= 0 ? link_fd : STDIN_FILENO;
     size_t size = link_fd >= 0 ? RECORD_SIZE : FRAME_SIZE;
-    uint8_t record[RECORD_SIZE];
-    uint8_t *target = link_fd >= 0 ? record : out;
+    uint8_t *target = partial;
     uint64_t started = plat_now_ms();
-    size_t used = 0;
+    size_t used = partial_used;
     while (used < size && !stopped
            && ((idle && !used) || plat_now_ms() - started < SECOND_MS)) {
         fd_set ready;
@@ -295,10 +298,13 @@ static int read_frame(uint8_t out[FRAME_SIZE], int idle)
             started = plat_now_ms();
         used += (size_t)count;
     }
-    /* -2 is clean silence at a frame boundary; a stalled partial frame is a broken stream. */
+    /* -2 is silence, also inside a record: the bytes read so far wait for the rest. */
+    partial_used = used == size ? 0 : used;
     if (used != size)
-        return stopped ? 0 : used ? -1 : -2;
-    if (link_fd >= 0 && !open_record(&link_session, out, record))
+        return stopped ? 0 : -2;
+    if (link_fd < 0)
+        memcpy(out, partial, FRAME_SIZE);
+    else if (!open_record(&link_session, out, partial))
         return -1;
     return 1;
 }
@@ -353,6 +359,19 @@ static int client_clipboard(Event event, void *context)
     return 1;
 }
 
+/* Client: echo each PING. A long transfer (a clipboard on a slow link) holds them back for
+ * longer than the server's silence limit, so while frames arrive, one goes out a second anyway. */
+static int echo(Event event, uint64_t *echoed)
+{
+    uint64_t now = plat_now_ms();
+    if (event.kind != PING && now - *echoed < SECOND_MS)
+        return 1;
+    *echoed = now;
+    uint8_t frame[FRAME_SIZE];
+    encode(frame, (Event){PING, 0, 0, 0});
+    return put_frame(frame);
+}
+
 static int receive_stream(Emit emit, void *context)
 {
     Held held;
@@ -361,6 +380,8 @@ static int receive_stream(Emit emit, void *context)
     Event event;
     int status, first = 1, silent = 0;
     const char *why = "release failed";
+    uint64_t echoed = plat_now_ms();
+    partial_used = 0;
     while ((status = read_frame(frame, first)) != 0) {
         if (status == -2) {
             /* Release held input after 1 s of silence but keep the session for Wi-Fi stalls. */
@@ -379,7 +400,7 @@ static int receive_stream(Emit emit, void *context)
         silent = 0;
         why = !decode(&event, frame)                                          ? "invalid frame"
               : !apply(&held, event, emit, context)                           ? "injection failed"
-              : answer_pings && event.kind == PING && !put_frame(frame)       ? "reply failed"
+              : answer_pings && !echo(event, &echoed)                         ? "reply failed"
               : answer_pings && !client_clipboard(event, context)             ? "clipboard reply failed"
                                                                               : NULL;
         if (why) {
@@ -531,11 +552,23 @@ static int send_to(int i, Event event)
         server.q_tail += RECORD_SIZE;
         return flush() && server.client[i].fd >= 0;
     }
-    if (!net_send_now(server.client[i].fd, record, RECORD_SIZE)) {
-        drop(i, "stalled or gone");
-        return 0;
-    }
-    return 1;
+    if (server.q_tail == server.q_head) {
+        /* A full socket is no stalled client: Windows takes a whole queue in one send and is
+         * full after it, and a slow link drains that slowly. What it does not take waits. */
+        long n = net_send_some(server.client[i].fd, record, RECORD_SIZE);
+        if (n >= 0 && n < RECORD_SIZE) {
+            memcpy(server.queue, record + n, RECORD_SIZE - (size_t)n);
+            server.q_head = 0;
+            server.q_tail = RECORD_SIZE - (size_t)n;
+            server.q_client = i;
+            server.due = 0;
+        }
+        if (n >= 0)
+            return 1;
+    } else if (net_send_now(server.client[i].fd, record, RECORD_SIZE))
+        return 1;
+    drop(i, "stalled or gone");
+    return 0;
 }
 
 /* Gives client i the current clipboard unless it already has it. */
