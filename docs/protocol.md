@@ -67,8 +67,9 @@ forward secrecy; the role labels make reflection and role swapping fail.
 
 Each frame is sealed with XChaCha20-Poly1305 into a 28-byte record: the 12 encrypted bytes,
 then the 16-byte tag. The nonce is 16 zero bytes followed by a 64-bit little-endian counter,
-one counter per direction, starting at 0. The counter is never sent. A bad tag, an exhausted
-counter, or a record cut short for more than a second ends the session.
+one counter per direction, starting at 0. The counter is never sent. A bad tag or an
+exhausted counter ends the session. A record cut short waits for its rest, as TCP may hold
+it back to resend a lost segment; the wait counts as silence (below).
 
 ## Session
 
@@ -76,7 +77,8 @@ After the handshake the client sends HELLO with its screen size and name length,
 frames that spell the name. The server matches the name to its layout and from then on:
 
 - sends PING every 2 seconds, and every 125 ms while the client holds a key or button; the
-  client answers each PING;
+  client answers each PING, and while frames arrive also sends one a second of its own, so a
+  long clipboard on a slow link, which holds the server's PINGs back, is not taken for silence;
 - sends ABS when the pointer enters the client, then input frames while it stays there;
 - sends RESET when the pointer leaves, and the client releases what the server held there;
 - sends CLIP and CLIP_DATA with the server's clipboard when the pointer enters, if it changed.
