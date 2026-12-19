@@ -119,7 +119,10 @@ void *plat_inject_open(void)
     return inject_fails ? NULL : &log_w;
 }
 
-/* The client's screen: every injected event is logged; Cmd-C ('c', HID 0x06) copies a text. */
+static void fill_text(int seed);
+
+/* The client's screen: every injected event is logged; Cmd-C ('c', HID 0x06) copies a text,
+ * 'd' (HID 0x07) the longest text there can be. */
 int plat_inject(void *context, Event event)
 {
     (void)context;
@@ -131,6 +134,8 @@ int plat_inject(void *context, Event event)
         memcpy(clipboard, "from right", 10);
         clipboard_size = 10;
     }
+    if (event.kind == KEY_DOWN && event.code == 0x07)
+        fill_text(5);
     return 1;
 }
 
@@ -173,11 +178,15 @@ void plat_clip_set(void *context, const char *text, size_t size)
     (void)context;
     assert(size < sizeof clipboard);
     memcpy(clipboard, text, size);
-    clipboard[size] = '\0';
     clipboard_size = size;
     if (is_client) {
         char line[80];
-        snprintf(line, sizeof line, "clip %.64s\n", clipboard);
+        uint64_t hash = text_hash((const uint8_t *)clipboard, size);
+        if (size > 64)  /* a long text by its size and hash */
+            snprintf(line, sizeof line, "clip %lu bytes %08lx%08lx\n", (unsigned long)size,
+                     (unsigned long)(hash >> 32), (unsigned long)(hash & 0xffffffff));
+        else
+            snprintf(line, sizeof line, "clip %.*s\n", (int)size, clipboard);
         log_line(line);
     }
 }
@@ -481,8 +490,8 @@ static void stop_listening(void)
     core_err = real_stderr();
 }
 
-/* What core.c printed since the last check, exactly. */
-static void heard(const char *want)
+/* What core.c printed since the last check. */
+static const char *said(void)
 {
     static char got[4096];
     assert(fflush(core_err) == 0 && fseek(core_err, said_at, SEEK_SET) == 0);
@@ -490,6 +499,12 @@ static void heard(const char *want)
     got[n] = '\0';
     said_at += (long)n;
     assert(fseek(core_err, 0, SEEK_END) == 0);
+    return got;
+}
+
+static void heard(const char *want)
+{
+    const char *got = said();
     if (strcmp(got, want) != 0) {
         fprintf(stderr, "core said \"%s\", expected \"%s\"\n", got, want);
         assert(0);
@@ -1314,6 +1329,488 @@ static void pipe_ends(void)
 }
 #endif
 
+/* ---- a lossy link: the client reaches the server through a proxy in this process ---- */
+
+/* What TCP shows of a bad network: delay and jitter, a slow link, reads cut at any byte, and
+ * stalls of 200 ms to 2 s while a lost segment waits for its retransmission. The choices
+ * come from a fixed seed; only the machine's timing differs from run to run. */
+static uint32_t lossy_seed = 0x5aa4b1;
+
+static uint32_t lossy_rand(uint32_t n)  /* 0 to n - 1 */
+{
+    lossy_seed ^= lossy_seed << 13;
+    lossy_seed ^= lossy_seed >> 17;
+    lossy_seed ^= lossy_seed << 5;
+    return lossy_seed % n;
+}
+
+static struct {
+    long delay, jitter;      /* ms before bytes read go on */
+    long bytes_per_ms;       /* 0: as fast as the sockets take them */
+    long pause;              /* up to this many ms after 1 in 64 writes that cut a read short */
+    uint32_t stall_odds;     /* 1 in this many writes stalls (0: none), at most once a second */
+    long stall_min, stall_max;
+} lossy;
+
+enum { FLOW_BYTES = 65536, FLOW_SEGS = 1024, PAIRS = 4 };
+
+/* One direction: bytes read from one socket wait their turn, then go on to the other. */
+typedef struct {
+    int from, to, eof, shut, hold;  /* hold: nothing goes on, as on a dead route */
+    uint8_t buf[FLOW_BYTES];
+    size_t head, tail;              /* buf[head, tail) is read and not passed on yet */
+    uint64_t got, sent;             /* stream offsets: read so far, passed on so far */
+    uint64_t seg_end[FLOW_SEGS], seg_at[FLOW_SEGS];  /* each read: where it ends, when it may go */
+    int seg_head, segs;
+    uint64_t newest, wait_until, calm, credit_at, last_write, eof_at;
+    long credit;
+    uint64_t stall_at, reset_at;    /* nonzero: stall or reset when sent reaches it */
+    long stall_ms;
+    uint64_t stalled;               /* when the last stall began */
+} Flow;
+
+typedef struct {
+    int live;
+    Flow up, down;                  /* client to server, server to client */
+} Pair;
+
+static Pair pairs[PAIRS];
+static Pair *pair;                  /* the newest connection */
+static int proxy_listener;
+static long (*real_tick)(void);
+
+/* hard: with a RST, which a socket the peer has closed may refuse to arrange */
+static void pair_close(Pair *p, int hard)
+{
+    struct linger now = {1, 0};
+    int fds[2] = {p->up.from, p->down.from};
+    for (int i = 0; i < 2; ++i) {
+        if (hard)
+            setsockopt(SOCK(fds[i]), SOL_SOCKET, SO_LINGER, (const char *)&now, sizeof now);
+        net_close(fds[i]);
+    }
+    p->live = 0;
+}
+
+/* Reads what has come, passes on what is due; -1 when the connection must be reset. */
+static int flow_pump(Flow *f, uint64_t now)
+{
+    if (!f->eof && f->segs < FLOW_SEGS) {
+        if (f->tail == FLOW_BYTES && f->head) {
+            memmove(f->buf, f->buf + f->head, f->tail - f->head);
+            f->tail -= f->head;
+            f->head = 0;
+        }
+        long n = f->tail < FLOW_BYTES ? net_recv(f->from, f->buf + f->tail, FLOW_BYTES - f->tail) : 0;
+        if (n < 0) {
+            f->eof = 1;
+            f->eof_at = now;
+        } else if (n > 0) {
+            uint64_t at = now + (uint64_t)lossy.delay + lossy_rand((uint32_t)lossy.jitter + 1);
+            if (at < f->newest)
+                at = f->newest;  /* a stream: later bytes never pass earlier ones */
+            f->newest = at;
+            f->tail += (size_t)n;
+            f->got += (uint64_t)n;
+            int k = (f->seg_head + f->segs++) % FLOW_SEGS;
+            f->seg_end[k] = f->got;
+            f->seg_at[k] = at;
+        }
+    }
+    if (lossy.bytes_per_ms) {
+        uint64_t elapsed = now - f->credit_at < 50 ? now - f->credit_at : 50;  /* bursts of 50 ms */
+        f->credit += (long)elapsed * lossy.bytes_per_ms;
+        if (f->credit > 50 * lossy.bytes_per_ms)
+            f->credit = 50 * lossy.bytes_per_ms;
+    }
+    f->credit_at = now;
+    while (!f->hold && f->segs && now >= f->seg_at[f->seg_head] && now >= f->wait_until) {
+        uint64_t end = f->seg_end[f->seg_head];
+        uint64_t n = 1 + lossy_rand(64);
+        if (n > end - f->sent)
+            n = end - f->sent;
+        if (f->stall_at > f->sent && f->stall_at - f->sent < n)
+            n = f->stall_at - f->sent;
+        if (f->reset_at > f->sent && f->reset_at - f->sent < n)
+            n = f->reset_at - f->sent;
+        if (lossy.bytes_per_ms && (long)n > f->credit)
+            n = (uint64_t)f->credit;
+        if (!n)
+            break;
+        long w = net_send_some(f->to, f->buf + f->head, (size_t)n);
+        if (w < 0)
+            return -1;
+        if (!w)
+            break;
+        f->head += (size_t)w;
+        f->sent += (uint64_t)w;
+        f->credit -= lossy.bytes_per_ms ? w : 0;
+        f->last_write = now;
+        if (f->head == f->tail)
+            f->head = f->tail = 0;
+        if (f->sent == end) {
+            f->seg_head = (f->seg_head + 1) % FLOW_SEGS;
+            --f->segs;
+        }
+        if (f->sent == f->reset_at)
+            return -1;
+        if (f->sent == f->stall_at) {
+            f->stall_at = 0;
+            f->stalled = now;
+            f->wait_until = now + (uint64_t)f->stall_ms;
+        } else if (lossy.stall_odds && now >= f->calm && !lossy_rand(lossy.stall_odds)) {
+            f->stalled = now;
+            f->wait_until = now + (uint64_t)lossy.stall_min
+                + lossy_rand((uint32_t)(lossy.stall_max - lossy.stall_min + 1));
+            f->calm = f->wait_until + 1000;  /* two stalls in a row would be one of over 1 s */
+        } else if (lossy.pause && f->sent != end && !lossy_rand(64))
+            f->wait_until = now + lossy_rand((uint32_t)lossy.pause + 1);
+        if (f->wait_until > now)
+            break;
+    }
+    if (f->eof && !f->segs && !f->hold && !f->shut) {  /* the FIN goes on after the data */
+#ifdef _WIN32
+        shutdown(SOCK(f->to), SD_SEND);
+#else
+        shutdown(f->to, SHUT_WR);
+#endif
+        f->shut = 1;
+    }
+    return 0;
+}
+
+static void lossy_pump(void)
+{
+    uint64_t now = plat_now_ms();
+    for (int fd; (fd = net_accept_socket(proxy_listener)) >= 0;) {
+        Pair *p = pairs;
+        while (p < pairs + PAIRS && p->live)
+            ++p;
+        assert(p < pairs + PAIRS);
+        memset(p, 0, sizeof *p);
+        p->live = 1;
+        p->up.from = p->down.to = fd;
+        p->up.to = p->down.from = dial(listen_port, 0);
+        pair = p;
+    }
+    for (Pair *p = pairs; p < pairs + PAIRS; ++p)
+        if (p->live && (flow_pump(&p->up, now) < 0 || flow_pump(&p->down, now) < 0))
+            pair_close(p, 1);
+        else if (p->live && p->up.shut && p->down.shut)
+            pair_close(p, 0);
+}
+
+static long lossy_tick(void)
+{
+    lossy_pump();
+    long wait = real_tick();
+    lossy_pump();
+    return wait;
+}
+
+/* Runs the server and the link for ms. */
+static void lossy_for(long ms)
+{
+    for (uint64_t end = plat_now_ms() + (uint64_t)ms; plat_now_ms() < end; pause_ms(1))
+        capture->tick();
+}
+
+static int lossy_wait(int (*done)(void), long ms)
+{
+    for (uint64_t end = plat_now_ms() + (uint64_t)ms; !done(); pause_ms(1)) {
+        if (plat_now_ms() >= end)
+            return 0;
+        capture->tick();
+    }
+    return 1;
+}
+
+/* The client's next log line if one comes within ms; the server and the link run meanwhile. */
+static int next_line(char *line, size_t size, long ms)
+{
+    for (uint64_t end = plat_now_ms() + (uint64_t)ms;;) {
+        char *nl = memchr(pending, '\n', pending_used);
+        if (nl) {
+            size_t length = (size_t)(nl - pending);
+            assert(length < size);
+            memcpy(line, pending, length);
+            line[length] = '\0';
+            memmove(pending, nl + 1, pending_used - length - 1);
+            pending_used -= length + 1;
+            return 1;
+        }
+        long n = log_read(pending + pending_used, sizeof pending - pending_used);
+        if (n > 0) {
+            pending_used += (size_t)n;
+            continue;
+        }
+        if (plat_now_ms() >= end)
+            return 0;
+        capture->tick();
+        pause_ms(1);
+    }
+}
+
+static void lossy_expect(const char *want, long ms)
+{
+    char line[96];
+    if (!next_line(line, sizeof line, ms)) {
+        fprintf(stderr, "client logged nothing in %ld ms, expected \"%s\"; core said \"%s\"\n", ms, want,
+                said());
+        assert(0);
+    }
+    if (strcmp(line, want) != 0) {
+        fprintf(stderr, "client logged \"%s\", expected \"%s\"\n", line, want);
+        assert(0);
+    }
+}
+
+static int lossy_running(void)
+{
+    return find_running("right-hand-screen", -1) >= 0;
+}
+
+static int lossy_gone(void)
+{
+    return !lossy_running();
+}
+
+static int big_text_back(void)
+{
+    if (clipboard_size != CLIP_MAX)
+        return 0;
+    for (size_t i = 0; i < CLIP_MAX; ++i)
+        if (clipboard[i] != (char)('a' + (i * 7 + 5) % 26))  /* what fill_text(5) wrote there */
+            return 0;
+    return 1;
+}
+
+/* Where the client's next record starts: after the 48-byte handshake answer, 28 bytes each. */
+static uint64_t next_record(const Flow *f)
+{
+    return f->sent <= 48 ? 48 : 48 + (f->sent - 48 + RECORD_SIZE - 1) / RECORD_SIZE * RECORD_SIZE;
+}
+
+static void at_pointer(char *want, size_t size)
+{
+    snprintf(want, size, "12 0 %ld %ld", (long)server.x, (long)server.y);
+}
+
+static void clip_line(char *want, size_t size)
+{
+    uint64_t hash = text_hash((const uint8_t *)clipboard, clipboard_size);
+    snprintf(want, size, "clip %lu bytes %08lx%08lx", (unsigned long)clipboard_size,
+             (unsigned long)(hash >> 32), (unsigned long)(hash & 0xffffffff));
+}
+
+/* Server 1024x768 with the client "right-hand-screen" 800x600 at 1,0, through the proxy. */
+static void lossy_script(void)
+{
+    static Capture wrapped;
+    wrapped = *capture;
+    real_tick = wrapped.tick;
+    wrapped.tick = lossy_tick;
+    capture = &wrapped;
+    char want[96], clip_want[96], line[96];
+
+    /* It joins over a slow (64 KB/s), jittery link with reads cut short. */
+    lossy.delay = 20;
+    lossy.jitter = 40;
+    lossy.bytes_per_ms = 64;
+    lossy.pause = 5;
+    clipboard_size = 0;
+    start_client();
+    assert(lossy_wait(lossy_running, 10000));
+    char started[200];
+    snprintf(started, sizeof started, "server 1024x768 listening on %u, 1 screen(s) placed\n"
+             "Local control active. F8 toggles forwarding. F12 exits.\n"
+             "client right-hand-screen connected 800x600 at 1,0\n", listen_port);
+    heard(started);
+
+    /* Order holds through stalls of 200 to 600 ms, and no key is let go in them. */
+    lossy.stall_odds = 60;
+    lossy.stall_min = 200;
+    lossy.stall_max = 600;
+    assert(event(MOVE, 0, 2000, 0) == SWALLOW_ACTIVE);
+    at_pointer(want, sizeof want);
+    lossy_expect(want, 5000);
+    enum { ORDERED = 240 };
+    static char lines[ORDERED][32];
+    int sent = 0, seen = 0;
+    while (seen < ORDERED) {
+        if (sent < ORDERED) {
+            int code = 0x1E + sent / 4 % 10;  /* '1' to '0': no hotkey, no copy */
+            if (sent % 4 == 0 || sent % 4 == 2) {
+                assert(event(sent % 4 ? KEY_UP : KEY_DOWN, code, 0, 0) == SWALLOW_ACTIVE);
+                snprintf(lines[sent], sizeof lines[sent], "%d %d 0 0", sent % 4 ? KEY_UP : KEY_DOWN, code);
+            } else {
+                assert(event(MOVE, 0, 1, 0) == SWALLOW_ACTIVE);
+                at_pointer(lines[sent], sizeof lines[sent]);
+            }
+            ++sent;
+            lossy_for((long)lossy_rand(20));
+        }
+        while (seen < sent && next_line(line, sizeof line, sent < ORDERED ? 0 : 5000)) {
+            if (strcmp(line, lines[seen]) != 0) {
+                fprintf(stderr, "client logged \"%s\", expected \"%s\"\n", line, lines[seen]);
+                assert(0);
+            }
+            ++seen;
+        }
+        assert(sent < ORDERED || seen == ORDERED);
+    }
+
+    /* 1.8 s inside a record, as a segment waits for a retransmission after a timeout: the
+     * held key is let go after 1 s, and the session goes on with nothing lost. */
+    lossy.stall_odds = 0;
+    lossy_for(300);
+    int slot = find_running("right-hand-screen", -1);
+    uint64_t since = server.client[slot].since;
+    assert(event(KEY_DOWN, 0x04, 0, 0) == SWALLOW_ACTIVE);
+    lossy_expect("2 4 0 0", 3000);
+    pair->down.stall_at = next_record(&pair->down) + 11;
+    pair->down.stall_ms = 1800;
+    assert(event(MOVE, 0, 1, 0) == SWALLOW_ACTIVE);
+    at_pointer(want, sizeof want);
+    lossy_expect("3 4 0 0", 3000);
+    long held = (long)(plat_now_ms() - pair->down.stalled);
+    assert(held >= 700 && held < 1600);
+    lossy_expect(want, 3000);
+    assert(find_running("right-hand-screen", -1) == slot && server.client[slot].since == since);
+    assert(event(KEY_UP, 0x04, 0, 0) == SWALLOW_ACTIVE);  /* already up there: not injected */
+    assert(event(MOVE, 0, 1, 0) == SWALLOW_ACTIVE);
+    at_pointer(want, sizeof want);
+    lossy_expect(want, 3000);
+    heard("pointer on right-hand-screen\n");
+
+    /* The longest clipboard both ways through stalls, first at 128 KB/s, over 5 s: it arrives
+     * whole, and the server does not take the client for silent while it reads. */
+    lossy.bytes_per_ms = 128;
+    lossy.stall_odds = 5000;
+    assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW);
+    lossy_expect("9 0 0 0", 3000);
+    assert(event(KEY_UP, 0x41, 0, 0) == CAPTURE_SWALLOW);
+    fill_text(11);
+    clip_line(clip_want, sizeof clip_want);
+    assert(event(MOVE, 0, 2000, 0) == SWALLOW_ACTIVE);
+    at_pointer(want, sizeof want);
+    lossy_expect(clip_want, 20000);
+    lossy_expect(want, 3000);
+    lossy.bytes_per_ms = 1000;
+    assert(event(KEY_DOWN, 0x07, 0, 0) == SWALLOW_ACTIVE);
+    lossy_expect("2 7 0 0", 3000);
+    assert(event(KEY_UP, 0x07, 0, 0) == SWALLOW_ACTIVE);
+    lossy_expect("3 7 0 0", 3000);
+    assert(event(MOVE, 0, -2000, 0) == 0);
+    lossy_expect("9 0 0 0", 3000);
+    assert(lossy_wait(big_text_back, 20000));
+    clip_line(clip_want, sizeof clip_want);
+    heard("pointer on server\npointer on right-hand-screen\npointer on server\n");
+
+    /* A reset inside a record: the held key is let go at once, the client comes back. */
+    lossy.stall_odds = 0;
+    assert(event(MOVE, 0, 2000, 0) == SWALLOW_ACTIVE);  /* it has this text already */
+    at_pointer(want, sizeof want);
+    lossy_expect(want, 3000);
+    assert(event(KEY_DOWN, 0x08, 0, 0) == SWALLOW_ACTIVE);
+    lossy_expect("2 8 0 0", 3000);
+    lossy_for(300);
+    pair->down.reset_at = next_record(&pair->down) + 13;
+    assert(event(MOVE, 0, 1, 0) == SWALLOW_ACTIVE);
+    lossy_expect("3 8 0 0", 3000);
+    uint64_t reset = plat_now_ms();
+    assert(lossy_wait(lossy_gone, 3000));
+    const char *got = said();  /* its read or a write may see the reset first */
+    if (strncmp(got, "pointer on right-hand-screen\nclient right-hand-screen left (", 60) != 0
+        || !strstr(got, ")\npointer on server\n")) {
+        fprintf(stderr, "core said \"%s\"\n", got);
+        assert(0);
+    }
+    assert(lossy_wait(lossy_running, 10000));
+    long back = (long)(plat_now_ms() - reset);
+    assert(back >= 900 && back < 6000);  /* it waits a second between tries */
+    heard("client right-hand-screen connected 800x600 at 1,0\n");
+
+    /* A dead route: nothing either way. The key is let go after 1 s; each side gives up after
+     * 5 s of silence, and the client comes back on a new connection. */
+    assert(event(MOVE, 0, 2000, 0) == SWALLOW_ACTIVE);  /* a new session gets the text again */
+    at_pointer(want, sizeof want);
+    lossy_expect(clip_want, 20000);
+    lossy_expect(want, 3000);
+    assert(event(KEY_DOWN, 0x08, 0, 0) == SWALLOW_ACTIVE);
+    lossy_expect("2 8 0 0", 3000);
+    lossy_for(300);
+    Pair *dead = pair;
+    dead->up.hold = dead->down.hold = 1;
+    lossy_expect("3 8 0 0", 3000);
+    held = (long)(plat_now_ms() - dead->down.last_write);
+    assert(held >= 800 && held < 1600);
+    uint64_t server_gone = 0, end = plat_now_ms() + 9000;
+    for (; (!server_gone || !dead->up.eof) && plat_now_ms() < end; pause_ms(1)) {
+        capture->tick();
+        if (!server_gone && lossy_gone())
+            server_gone = plat_now_ms();
+    }
+    assert(server_gone && dead->up.eof);
+    long server_waited = (long)(server_gone - dead->up.last_write);
+    long client_waited = (long)(dead->up.eof_at - dead->down.last_write);
+    assert(server_waited >= 5000 && server_waited < 6500);
+    assert(client_waited >= 4900 && client_waited < 6500);
+    heard("pointer on right-hand-screen\nclient right-hand-screen left (silent)\npointer on server\n");
+    assert(lossy_wait(lossy_running, 10000));
+    pair_close(dead, 1);
+    heard("client right-hand-screen connected 800x600 at 1,0\n");
+
+    /* Stopped with the pointer there: the client is told to let go. */
+    assert(event(MOVE, 0, 2000, 0) == SWALLOW_ACTIVE);
+    at_pointer(want, sizeof want);
+    lossy_expect(clip_want, 20000);
+    lossy_expect(want, 3000);
+    stopped = 1;
+    assert(capture->tick() < 0);
+    lossy_expect("9 0 0 0", 3000);
+    heard("pointer on right-hand-screen\n");
+}
+
+static void lossy_client(unsigned port, const char *key);
+static void lossy_client_end(void);
+
+static void lossy_run(const char *key)
+{
+    struct sockaddr_in address;
+    memset(&address, 0, sizeof address);
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(0x7f000001);
+    addr_size size = sizeof address;
+    proxy_listener = (int)socket(AF_INET, SOCK_STREAM, 0);
+    assert(proxy_listener >= 0 && bind(SOCK(proxy_listener), (struct sockaddr *)&address, size) == 0);
+    assert(listen(SOCK(proxy_listener), 4) == 0);
+    assert(getsockname(SOCK(proxy_listener), (struct sockaddr *)&address, &size) == 0);
+    assert(net_nonblocking(proxy_listener));
+    pending_used = 0;  /* the first client's last lines */
+    lossy_client(ntohs(address.sin_port), key);
+
+    char port[8];
+    listen_port = free_port();
+    snprintf(port, sizeof port, "%u", listen_port);
+    config_default(&config);
+    set("mode", "server");
+    set("listen", port);
+    set("key", key);
+    set("screen", "right-hand-screen 1 0");
+    scene = lossy_script;
+    assert(run() == 0);
+    scene = NULL;
+    stopped = 0;
+    heard("client right-hand-screen left (server stopped)\npointer on server\n");
+    lossy_client_end();
+    for (Pair *p = pairs; p < pairs + PAIRS; ++p)
+        if (p->live)
+            pair_close(p, 0);
+    net_close(proxy_listener);
+    pending_used = 0;
+}
+
 static void more(const char *dir, const char *key)
 {
     stopped = 0;
@@ -1341,6 +1838,7 @@ static void more(const char *dir, const char *key)
     stopped = 0;
     heard("");
 
+    lossy_run(key);
     receive_ends();
     run_ends(dir, key);
     config_ends(dir, key);
@@ -1378,6 +1876,52 @@ static unsigned free_port(void)
     assert(getsockname(fd, (struct sockaddr *)&address, &size) == 0);
     closesocket(fd);
     return ntohs(address.sin_port);
+}
+
+/* The client again, through the lossy link's proxy. */
+static HANDLE lossy_process;
+static DWORD lossy_pid;
+
+static void lossy_client(unsigned port, const char *key)
+{
+    char self[MAX_PATH], command[3 * MAX_PATH];
+    SECURITY_ATTRIBUTES inherit = {sizeof inherit, NULL, TRUE};
+    HANDLE log_child = NULL, start_child = NULL;  /* clang: a failed first CreatePipe skips the second */
+    assert(SetHandleInformation((HANDLE)(SOCKET)proxy_listener, HANDLE_FLAG_INHERIT, 0));
+    assert(CreatePipe(&log_r, &log_child, &inherit, 0) && CreatePipe(&start_child, &start_w, &inherit, 0));
+    assert(SetHandleInformation(log_r, HANDLE_FLAG_INHERIT, 0)
+           && SetHandleInformation(start_w, HANDLE_FLAG_INHERIT, 0));
+    DWORD length = GetModuleFileNameA(NULL, self, sizeof self);
+    assert(length && length < sizeof self);
+    snprintf(command, sizeof command, "\"%s\" client %u %lu %lu %lu \"%s\"", self, port,
+             (unsigned long)(uintptr_t)log_child, (unsigned long)(uintptr_t)start_child,
+             (unsigned long)GetCurrentProcessId(), key);
+    STARTUPINFOA startup;
+    memset(&startup, 0, sizeof startup);
+    startup.cb = sizeof startup;
+    PROCESS_INFORMATION child;
+    assert(CreateProcessA(NULL, command, NULL, NULL, TRUE, CREATE_NEW_PROCESS_GROUP, NULL, NULL,
+                          &startup, &child));
+    CloseHandle(log_child);
+    CloseHandle(start_child);
+    CloseHandle(child.hThread);
+    lossy_process = child.hProcess;
+    lossy_pid = child.dwProcessId;
+}
+
+static void lossy_client_end(void)
+{
+    DWORD status = 1;
+    assert(GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, lossy_pid));
+    int done = WaitForSingleObject(lossy_process, 3000) == WAIT_OBJECT_0;
+    if (!done) {
+        TerminateProcess(lossy_process, 1);
+        WaitForSingleObject(lossy_process, INFINITE);
+    }
+    assert(done && GetExitCodeProcess(lossy_process, &status) && status == 0);
+    CloseHandle(lossy_process);
+    CloseHandle(log_r);
+    CloseHandle(start_w);
 }
 
 /* test-core client PORT LOG START PARENT KEY: the client side, started by main below. */
@@ -1478,6 +2022,61 @@ static unsigned free_port(void)
     assert(getsockname(fd, (struct sockaddr *)&address, &size) == 0);
     close(fd);
     return ntohs(address.sin_port);
+}
+
+/* The client again, through the lossy link's proxy. */
+static pid_t lossy_pid;
+
+static void lossy_client(unsigned port, const char *key)
+{
+    int start[2], log[2];
+    char parent_pid[24], connect_to[32];
+    snprintf(parent_pid, sizeof parent_pid, "%ld", (long)getpid());
+    snprintf(connect_to, sizeof connect_to, "127.0.0.1:%u", port);
+    assert(pipe(start) == 0 && pipe(log) == 0);
+    lossy_pid = fork();
+    assert(lossy_pid >= 0);
+    if (lossy_pid == 0) {
+        char go;
+        core_err = real_stderr();  /* not the server's file of status lines */
+        is_client = 1;
+        clipboard_size = 0;
+        setenv("SAAKVM_PARENT", parent_pid, 1);
+        net_close(proxy_listener);
+        log_w = log[1];
+        close(log[0]);
+        close(start[1]);
+        assert(read(start[0], &go, 1) == 1);
+        char *argv[] = {"saakvm", "run", "-f", "/dev/null", "-m", "client", "-c", connect_to,
+                        "-k", (char *)key, "-n", "right-hand-screen", NULL};
+        optind = 1;  /* the server's parse ran to its end */
+        _exit(saakvm_main(12, argv));
+    }
+    close(start[0]);
+    close(log[1]);
+    if (start_w >= 0)
+        close(start_w);
+    if (log_r >= 0)
+        close(log_r);
+    start_w = start[1];
+    log_r = log[0];
+    assert(fcntl(log_r, F_SETFL, fcntl(log_r, F_GETFL) | O_NONBLOCK) == 0);
+}
+
+static void lossy_client_end(void)
+{
+    int status, done = 0;
+    kill(lossy_pid, SIGTERM);
+    for (int i = 0; i < 300 && !done; ++i) {
+        done = waitpid(lossy_pid, &status, WNOHANG) == lossy_pid;
+        if (!done)
+            pause_ms(10);
+    }
+    if (!done) {
+        kill(lossy_pid, SIGKILL);
+        waitpid(lossy_pid, &status, 0);
+    }
+    assert(done && WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 int main(void)
