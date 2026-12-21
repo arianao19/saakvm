@@ -42,7 +42,7 @@ The core needs a C99 compiler and `make`. Each platform builds one backend:
 | Windows on ARM64 (native) | `make win-arm64 gui-win-arm64 ARM64_CC=clang` | MSYS2 CLANGARM64 |
 
 Optional GUIs for Linux and the BSDs: `make saakvm-gui-x11` (libX11) and
-`make saakvm-gui-wayland` (libwayland-client 1.20+, libxkbcommon). Install with
+`make saakvm-gui-wayland` (libwayland-client 1.20+, libxkbcommon, libdbus-1). Install with
 `make install` (`PREFIX` and `DESTDIR` work as usual).
 
 On OpenBSD add `CPPFLAGS=-I/usr/X11R6/include LDFLAGS=-L/usr/X11R6/lib`; on FreeBSD
@@ -82,8 +82,8 @@ be changed with `-t` and `-q`. The GUIs (`Saakvm.app`, `saakvm-gui64.exe`, `saak
 `saakvm-gui-wayland`) edit the same settings, including the screen grid, and start the same
 core. Only one `run` uses a configuration file at a time, and a GUI will not save over a change
 made from the shell without asking. The Windows and macOS GUIs live in the tray and menu bar;
-the X11 GUI docks in an XEmbed tray when there is one. Wayland has no tray protocol, so the
-Wayland GUI is a window only. See [saakvm(1)](docs/saakvm.1) for every option.
+the X11 GUI docks in an XEmbed tray and the Wayland GUI shows a StatusNotifierItem over D-Bus,
+when the desktop has such a tray. Without one, the window is the whole program. See [saakvm(1)](docs/saakvm.1) for every option.
 
 ## Permissions
 
