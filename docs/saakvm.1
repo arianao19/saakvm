@@ -39,6 +39,10 @@ The commands are:
 Read the configuration file, apply the
 .Ar options ,
 and run in the configured mode until stopped.
+Only one
+.Cm run
+at a time may use a configuration file; a second one exits with
+.Dq already running .
 .It Cm config
 Print the configuration that
 .Cm run
@@ -165,6 +169,10 @@ Where the default configuration file lives.
 The configuration file on Unix.
 .It Pa %APPDATA%\esaakvm\esaakvm.conf
 The configuration file on Windows.
+.It Pa saakvm.conf.lock
+Beside the configuration file; locked while
+.Cm run
+uses it.
 .El
 .Sh EXIT STATUS
 .Ex -std

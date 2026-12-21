@@ -6,7 +6,18 @@ the configuration file may change between minor versions; such changes are liste
 
 ## [Unreleased]
 
+### Added
+
+- The X11 GUI docks an icon in the system tray when one is running (the XEmbed protocol).
+  Left click shows or hides the window, right click opens Start/Stop, Settings and Quit, and
+  closing the window leaves it in the tray, as on Windows.
+
 ### Fixed
+
+- `saakvm run` started from the shell and from a GUI with the same configuration file both
+  drove the input of one machine. A second `run` on one file now exits with "already running".
+- Save in a GUI overwrote settings changed from the shell while the window was open. It now
+  says so and saves only when pressed again.
 
 - A client whose stream stalls inside a record, as when TCP resends a lost segment, releases
   held keys after 1 second and keeps the session for 5, as for any other silence. It used to

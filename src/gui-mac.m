@@ -39,6 +39,14 @@ static int run_core(NSArray *arguments, NSString **output, NSString **error)
     return status;
 }
 
+/* Everything `saakvm config` prints, errors included, to tell whether the file changed. */
+static NSString *read_config(void)
+{
+    NSString *out = nil, *err = nil;
+    run_core([NSArray arrayWithObject:@"config"], &out, &err);
+    return [NSString stringWithFormat:@"%@\n%@", out ? out : @"", err ? err : @""];
+}
+
 enum { SCREENS = 1024, GRID = 1000, MIN_CELL = 28, MAX_CELL = 80 };  /* limits match config.h */
 
 /* Same rule as the core, checked here so a bad click gets an answer at once. */
@@ -512,6 +520,7 @@ static BOOL valid_name(NSString *name)
     NSTask *core;
     NSFileHandle *coreErr;
     NSMutableData *coreLine;  /* stderr bytes after the last newline */
+    NSString *onDisk;         /* read_config() at the last load or save */
 }
 @end
 
@@ -586,6 +595,8 @@ static BOOL valid_name(NSString *name)
     [layout clear];
     NSString *out = nil, *err = nil;
     int failed = run_core([NSArray arrayWithObject:@"config"], &out, &err) != 0;
+    [onDisk release];
+    onDisk = [[NSString stringWithFormat:@"%@\n%@", out ? out : @"", err ? err : @""] retain];
     if (!failed) {
         for (NSString *line in [out componentsSeparatedByString:@"\n"]) {
             NSRange eq = [line rangeOfString:@" = "];
@@ -745,11 +756,20 @@ static BOOL valid_name(NSString *name)
     [args addObject:@"-n"];
     [args addObject:[clientName stringValue]];
     [layout addArguments:args];
+    NSString *now = read_config();
+    if (![now isEqualToString:onDisk]) {  /* never silently overwrite a change from the shell */
+        [onDisk release];
+        onDisk = [now retain];
+        [message setStringValue:@"Changed outside this window. Save again to overwrite."];
+        return NO;
+    }
     NSString *err = nil;
     if (run_core(args, NULL, &err) != 0) {
         [message setStringValue:[err length] ? err : @"Cannot save settings"];
         return NO;
     }
+    [onDisk release];
+    onDisk = [read_config() retain];
     [window orderOut:nil];
     if (core) {
         [self stop];

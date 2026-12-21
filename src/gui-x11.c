@@ -156,12 +156,23 @@ static void default_key(char *out)
         snprintf(out, TEXT, "%s/.config/saakvm/pair.key", home ? home : "");
 }
 
+/* What `saakvm config` printed at the last load or save. Save compares it with the file
+ * now, so it never silently overwrites a change made from the shell meanwhile. */
+static char on_disk[SCREENS * 64 + 4096];  /* room for a full layout */
+
+static int read_config(char *out)
+{
+    char *argv[] = {core, "config", NULL};
+    return run_core(argv, out, sizeof on_disk);
+}
+
 static void load(void)
 {
-    static char out[SCREENS * 64 + 4096];  /* room for a full layout */
-    char *argv[] = {core, "config", NULL};
+    static char out[sizeof on_disk];
     default_key(widgets[KEY].text);
-    if (run_core(argv, out, sizeof out) != 0) {
+    int status = read_config(out);
+    memcpy(on_disk, out, sizeof out);
+    if (status != 0) {
         first_line(message, out[0] ? out : "Cannot run saakvm next to this program.");
         return;
     }
@@ -217,8 +228,16 @@ static int save(void)
         argv[argc++] = spec[i];
     }
     argv[argc] = NULL;
+    static char now[sizeof on_disk];
+    read_config(now);
+    if (strcmp(now, on_disk) != 0) {
+        memcpy(on_disk, now, sizeof now);
+        snprintf(message, sizeof message, "Changed outside this window. Save again to overwrite.");
+        return 0;
+    }
     int status = run_core(argv, out, sizeof out);
     if (status == 0) {
+        read_config(on_disk);
         snprintf(message, sizeof message, "Saved.");
         memcpy(loaded, screens, (size_t)nscreens * sizeof *screens);
         nloaded = nscreens;
@@ -535,7 +554,7 @@ static void click(int w, int button)
             snprintf(message, sizeof message, "Click a screen in the grid first.");
             return;
         }
-        snprintf(message, sizeof message, "Removed %s. Save to apply.", screens[i].name);
+        snprintf(message, sizeof message, "Removed %.32s. Save to apply.", screens[i].name);
         screens[i] = screens[--nscreens];
         selected = -1;
     }
@@ -629,6 +648,79 @@ static void type(XKeyEvent *key)
     }
 }
 
+/* Tray icon over the XEmbed system tray protocol, which X11 panels speak and KDE and GNOME
+ * (with its AppIndicator extension) bridge from XWayland. Without a tray the window is
+ * the whole program, as before. Left click shows or hides the window, right click opens
+ * a menu. */
+enum { MENU_W = 120, MENU_ROW = 22, MENU_ITEMS = 3 };
+static Window tray, menu;
+static int docked, tray_w = 22, tray_h = 22;
+static Atom tray_selection, tray_opcode;
+
+static void dock(Display *d)
+{
+    Window owner = XGetSelectionOwner(d, tray_selection);
+    if (owner == None)
+        return;
+    XEvent e;
+    memset(&e, 0, sizeof e);
+    e.xclient.type = ClientMessage;
+    e.xclient.window = owner;
+    e.xclient.message_type = tray_opcode;
+    e.xclient.format = 32;
+    e.xclient.data.l[0] = CurrentTime;
+    e.xclient.data.l[1] = 0;  /* SYSTEM_TRAY_REQUEST_DOCK */
+    e.xclient.data.l[2] = (long)tray;
+    XSendEvent(d, owner, False, NoEventMask, &e);
+    docked = 1;
+}
+
+static void draw_tray(Display *d, GC gc, XFontStruct *font)
+{
+    unsigned long black = BlackPixel(d, DefaultScreen(d)), white = WhitePixel(d, DefaultScreen(d));
+    int m = (tray_w < tray_h ? tray_w : tray_h) / 6;
+    XSetForeground(d, gc, child > 0 ? dark_green : grey);
+    XFillRectangle(d, tray, gc, m, m, (unsigned)(tray_w - 2 * m), (unsigned)(tray_h - 2 * m));
+    XSetForeground(d, gc, child > 0 ? white : black);
+    XDrawRectangle(d, tray, gc, m, m, (unsigned)(tray_w - 2 * m - 1), (unsigned)(tray_h - 2 * m - 1));
+    XDrawString(d, tray, gc, (tray_w - XTextWidth(font, "K", 1)) / 2, (tray_h + font->ascent) / 2 - 1, "K", 1);
+}
+
+static const char *menu_item(int i)
+{
+    return i == 0 ? (child > 0 ? "Stop" : "Start") : i == 1 ? "Settings" : "Quit";
+}
+
+static void draw_menu(Display *d, GC gc, XFontStruct *font)
+{
+    XSetForeground(d, gc, WhitePixel(d, DefaultScreen(d)));
+    XFillRectangle(d, menu, gc, 0, 0, MENU_W, MENU_ROW * MENU_ITEMS);
+    XSetForeground(d, gc, BlackPixel(d, DefaultScreen(d)));
+    XDrawRectangle(d, menu, gc, 0, 0, MENU_W - 1, MENU_ROW * MENU_ITEMS - 1);
+    for (int i = 0; i < MENU_ITEMS; ++i)
+        XDrawString(d, menu, gc, 10, i * MENU_ROW + (MENU_ROW + font->ascent) / 2 - 1,
+                    menu_item(i), (int)strlen(menu_item(i)));
+}
+
+/* Opens at the pointer, kept on screen; the pointer grab closes it on a click elsewhere. */
+static void open_menu(Display *d, int x, int y)
+{
+    int sw = DisplayWidth(d, DefaultScreen(d)), sh = DisplayHeight(d, DefaultScreen(d));
+    x = x + MENU_W > sw ? sw - MENU_W : x;
+    y = y + MENU_ROW * MENU_ITEMS > sh ? y - MENU_ROW * MENU_ITEMS : y;
+    XMoveWindow(d, menu, x, y);
+    XMapRaised(d, menu);
+    XGrabPointer(d, menu, False, ButtonPressMask, GrabModeAsync, GrabModeAsync, None, None, CurrentTime);
+}
+
+static void show_window(Display *d, Window win, int show)
+{
+    if (show)
+        XMapRaised(d, win);
+    else
+        XUnmapWindow(d, win);
+}
+
 int main(int argc, char **argv)
 {
     (void)argc;
@@ -667,6 +759,24 @@ int main(int argc, char **argv)
     }
     GC gc = XCreateGC(d, win, 0, NULL);
     XSetFont(d, gc, font->fid);
+    char name[32];
+    snprintf(name, sizeof name, "_NET_SYSTEM_TRAY_S%d", screen);
+    tray_selection = XInternAtom(d, name, False);
+    tray_opcode = XInternAtom(d, "_NET_SYSTEM_TRAY_OPCODE", False);
+    Atom manager = XInternAtom(d, "MANAGER", False), xembed_info = XInternAtom(d, "_XEMBED_INFO", False);
+    tray = XCreateSimpleWindow(d, RootWindow(d, screen), 0, 0, (unsigned)tray_w, (unsigned)tray_h, 0,
+                               BlackPixel(d, screen), WhitePixel(d, screen));
+    XStoreName(d, tray, "Saakvm");
+    long info[2] = {0, 1};  /* XEmbed version 0, XEMBED_MAPPED: the tray maps it */
+    XChangeProperty(d, tray, xembed_info, xembed_info, 32, PropModeReplace, (unsigned char *)info, 2);
+    XSelectInput(d, tray, ExposureMask | ButtonPressMask | StructureNotifyMask);
+    XSetWindowAttributes popup = {0};
+    popup.override_redirect = True;
+    menu = XCreateWindow(d, RootWindow(d, screen), 0, 0, MENU_W, MENU_ROW * MENU_ITEMS, 0, CopyFromParent,
+                         InputOutput, CopyFromParent, CWOverrideRedirect, &popup);
+    XSelectInput(d, menu, ExposureMask | ButtonPressMask);
+    XSelectInput(d, RootWindow(d, screen), StructureNotifyMask);  /* MANAGER: a tray started */
+    dock(d);
     load();
     XMapWindow(d, win);
     for (int running = 1; running;) {
@@ -674,6 +784,48 @@ int main(int argc, char **argv)
             XEvent e;
             XNextEvent(d, &e);
             int w = -1;
+            if (e.xany.window == menu) {
+                if (e.type == ButtonPress) {
+                    XUngrabPointer(d, CurrentTime);
+                    XUnmapWindow(d, menu);
+                    int x = e.xbutton.x, y = e.xbutton.y, i = y / MENU_ROW;
+                    if (x < 0 || x >= MENU_W || y < 0 || i >= MENU_ITEMS)
+                        continue;
+                    if (i == 0)
+                        click(RUN, 1);
+                    else if (i == 1)
+                        show_window(d, win, 1);
+                    else
+                        running = 0;
+                    draw(d, win, gc, font);  /* Start/Stop changed the button */
+                } else if (e.type == Expose)
+                    draw_menu(d, gc, font);
+                continue;
+            }
+            if (e.xany.window == tray) {
+                if (e.type == ConfigureNotify) {
+                    tray_w = e.xconfigure.width;
+                    tray_h = e.xconfigure.height;
+                } else if (e.type == ReparentNotify && e.xreparent.parent == RootWindow(d, screen)) {
+                    docked = 0;  /* the tray went away: the window is all that is left */
+                    XUnmapWindow(d, tray);
+                    show_window(d, win, 1);
+                } else if (e.type == ButtonPress && e.xbutton.button == 3)
+                    open_menu(d, e.xbutton.x_root, e.xbutton.y_root);
+                else if (e.type == ButtonPress && e.xbutton.button == 1) {
+                    XWindowAttributes a;
+                    show_window(d, win, !(XGetWindowAttributes(d, win, &a) && a.map_state == IsViewable));
+                }
+                if (e.type == Expose || e.type == ConfigureNotify)
+                    draw_tray(d, gc, font);
+                continue;
+            }
+            if (e.xany.window == RootWindow(d, screen)) {
+                if (e.type == ClientMessage && e.xclient.message_type == manager
+                    && (Atom)e.xclient.data.l[1] == tray_selection)
+                    dock(d);
+                continue;
+            }
             if (e.type == ButtonPress && (w = hit(e.xbutton.x, e.xbutton.y)) < 0 && server_mode())
                 click_grid(e.xbutton.x, e.xbutton.y);
             else if (e.type == ButtonPress)
@@ -688,12 +840,17 @@ int main(int argc, char **argv)
                 widgets[SAVE].y = widgets[RUN].y = win_h - 44;
             } else if (e.type == KeyPress)
                 type(&e.xkey);
-            else if (e.type == ClientMessage && (Atom)e.xclient.data.l[0] == wm_delete)
-                running = 0;
-            else if (e.type != Expose)
+            else if (e.type == ClientMessage && (Atom)e.xclient.data.l[0] == wm_delete) {
+                if (docked)
+                    XUnmapWindow(d, win);  /* keeps running in the tray, like on Windows */
+                else
+                    running = 0;
+            } else if (e.type != Expose)
                 continue;
             draw(d, win, gc, font);
         }
+        if (docked)
+            draw_tray(d, gc, font);
         if (!running)
             break;
         XFlush(d);

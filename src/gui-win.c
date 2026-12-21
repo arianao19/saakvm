@@ -426,14 +426,25 @@ static void track(const char *line)
     InvalidateRect(grid, NULL, FALSE);
 }
 
+/* What `saakvm config` printed at the last load or save. Save compares it with the file
+ * now, so it never silently overwrites a change made from the shell meanwhile. */
+static char on_disk[1 << 16];  /* 1024 screen lines are about 55 KB */
+
+static int read_config(char *out)
+{
+    const char *argv[] = {"config", NULL};
+    return run_core(argv, out, sizeof on_disk);
+}
+
 static void load(void)
 {
-    static char out[1 << 16];  /* 1024 screen lines are about 55 KB */
+    static char out[sizeof on_disk];
     char key[FIELD];
-    const char *argv[] = {"config", NULL};
     default_key(key);
     set(KEY, key);
-    if (run_core(argv, out, sizeof out) != 0) {
+    int status = read_config(out);
+    memcpy(on_disk, out, sizeof out);
+    if (status != 0) {
         first_line(out[0] ? out : "Cannot run " CORE_EXE " next to this program.");
         return;
     }
@@ -516,9 +527,17 @@ static int save(void)
                    "or save after fewer changes.");
         return 0;
     }
+    static char now[sizeof on_disk];
+    read_config(now);
+    if (strcmp(now, on_disk) != 0) {
+        memcpy(on_disk, now, sizeof now);
+        first_line("Changed outside this window. Save again to overwrite.");
+        return 0;
+    }
     int code = run_core(argv, out, sizeof out);
     first_line(code == 0 ? "Saved." : out[0] ? out : "Cannot run " CORE_EXE " next to this program.");
     if (code == 0) {
+        read_config(on_disk);
         memcpy(stored, placed, sizeof *placed * (size_t)nplaced);
         nstored = nplaced;
     }
