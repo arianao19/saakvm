@@ -114,15 +114,16 @@ evdev: src/evdev.c src/ei.c src/ei.h src/portal.c src/portal.h $(CORE) $(CORE_H)
 saakvm-gui-x11: src/gui-x11.c
 	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ src/gui-x11.c -lX11 $(LDLIBS)
 
-# Native Wayland window: needs only libwayland-client (1.20+) and libxkbcommon.
+# Native Wayland window: needs libwayland-client (1.20+), libxkbcommon and, for the tray
+# icon, libdbus-1.
 # Old glibc may also need LDLIBS=-lrt (shm_open).
-WAYLAND_CFLAGS = `pkg-config --cflags wayland-client xkbcommon`
-WAYLAND_LIBS = `pkg-config --libs wayland-client xkbcommon`
+WAYLAND_CFLAGS = `pkg-config --cflags wayland-client xkbcommon dbus-1`
+WAYLAND_LIBS = `pkg-config --libs wayland-client xkbcommon dbus-1`
 WAYLAND_SRC = vendor/xdg-shell-protocol.c vendor/xdg-decoration-unstable-v1-protocol.c
 WAYLAND_H = vendor/xdg-shell-client-protocol.h vendor/xdg-decoration-unstable-v1-client-protocol.h
 
-saakvm-gui-wayland: src/gui-wayland.c $(WAYLAND_SRC) $(WAYLAND_H)
-	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(WAYLAND_CFLAGS) $(LDFLAGS) -o $@ src/gui-wayland.c $(WAYLAND_SRC) $(WAYLAND_LIBS) $(LDLIBS)
+saakvm-gui-wayland: src/gui-wayland.c src/sni.c src/sni.h $(WAYLAND_SRC) $(WAYLAND_H)
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(WAYLAND_CFLAGS) $(LDFLAGS) -o $@ src/gui-wayland.c src/sni.c $(WAYLAND_SRC) $(WAYLAND_LIBS) $(LDLIBS)
 
 # The GUI, if built, goes beside the core because it runs the core from its own directory.
 PREFIX = /usr/local

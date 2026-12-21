@@ -11,6 +11,9 @@ the configuration file may change between minor versions; such changes are liste
 - The X11 GUI docks an icon in the system tray when one is running (the XEmbed protocol).
   Left click shows or hides the window, right click opens Start/Stop, Settings and Quit, and
   closing the window leaves it in the tray, as on Windows.
+- The Wayland GUI shows the same icon and menu as a StatusNotifierItem over D-Bus, the tray
+  protocol of KDE, waybar and GNOME's AppIndicator extension. So far tested against a stand-in
+  tray host on weston, not on those desktops. Building it now needs libdbus-1.
 
 ### Fixed
 

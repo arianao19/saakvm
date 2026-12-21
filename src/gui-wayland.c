@@ -1,5 +1,6 @@
 /* Settings and control window for Wayland, speaking the protocol directly: only
- * libwayland-client and libxkbcommon, which every Wayland desktop already has.
+ * libwayland-client, libxkbcommon and, for the tray icon, libdbus-1, which every
+ * Wayland desktop already has.
  * It draws with an embedded 8x8 font into shared-memory buffers. Like the other
  * GUIs it never parses or writes the config itself: `saakvm config [-w]` does, so
  * CLI and GUI always agree. It sleeps in poll() on the display socket, the core's
@@ -23,6 +24,7 @@
 #include <xkbcommon/xkbcommon.h>
 #include "xdg-shell-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
+#include "sni.h"
 
 /* GLYPH: font8x8 drawn at 2x. TITLE: our own bar when the compositor will not decorate. */
 enum { WIDTH = 720, HEIGHT = 640, MIN_W = 700, MIN_H = 520, ROW = 36, FIELD_X = 200, FIELD_H = 28 };
@@ -927,7 +929,7 @@ static void click_grid(int x0, int y0)
     screens[at].x = x;
     screens[at].y = y;
     selected = at;
-    snprintf(message, sizeof message, "%s at %d,%d. Save to apply.", name, x, y);
+    snprintf(message, sizeof message, "%.32s at %d,%d. Save to apply.", name, x, y);
 }
 
 /* cp: the key's character, 0 if none or a Ctrl chord. */
@@ -958,13 +960,36 @@ static void type(xkb_keysym_t sym, uint32_t cp, int shift)
     }
 }
 
+static int visible = 1;
+static void close_window(void);
+
+/* The tray icon: the X11 GUI's grey or green square with a K, 24 pixels on a side. */
+static void tray_icon(void)
+{
+    enum { SIDE = 24 };
+    static uint32_t argb[SIDE * SIDE];
+    int on = child > 0;
+    for (int y = 0; y < SIDE; ++y)
+        for (int x = 0; x < SIDE; ++x) {
+            int edge = x == 2 || y == 2 || x == SIDE - 3 || y == SIDE - 3;
+            int inside = x >= 2 && y >= 2 && x <= SIDE - 3 && y <= SIDE - 3;
+            argb[y * SIDE + x] = !inside ? 0 : edge ? BLACK : on ? DARK_GREEN : GREY;
+        }
+    const unsigned char *k = font['K' - 0x20];
+    for (int y = 0; y < 16; ++y)
+        for (int x = 0; x < 16; ++x)
+            if (k[y / 2] >> (x / 2) & 1)
+                argb[(y + 4) * SIDE + x + 4] = on ? WHITE : BLACK;
+    sni_update(on, argb, SIDE, on ? "Running" : "Stopped");
+}
+
 /* Surface coordinates; our title bar moves the window and its x closes it. */
 static void press(int x, int y, uint32_t button, uint32_t serial)
 {
     int surf_w = win_w, surf_h = win_h + top;
     if (y < top) {
         if (x >= surf_w - TITLE && button == BTN_LEFT)
-            running = 0;
+            close_window();
         else if (button == BTN_LEFT && seat)
             xdg_toplevel_move(toplevel, seat, serial);
         else if (button == BTN_RIGHT && seat)
@@ -1020,7 +1045,7 @@ static void toplevel_configure(void *data, struct xdg_toplevel *t, int32_t w, in
 static void toplevel_close(void *data, struct xdg_toplevel *t)
 {
     (void)data, (void)t;
-    running = 0;
+    close_window();
 }
 
 static const struct xdg_toplevel_listener toplevel_listener = {
@@ -1058,6 +1083,54 @@ static void xsurface_configure(void *data, struct xdg_surface *s, uint32_t seria
 }
 
 static const struct xdg_surface_listener xsurface_listener = {xsurface_configure};
+
+/* The window's roles. Hiding destroys them, which every compositor takes as unmap;
+ * showing makes them again, and the commit without a buffer asks for a configure. */
+static void make_window(void)
+{
+    xsurface = xdg_wm_base_get_xdg_surface(wm_base, surface);
+    xdg_surface_add_listener(xsurface, &xsurface_listener, NULL);
+    toplevel = xdg_surface_get_toplevel(xsurface);
+    xdg_toplevel_add_listener(toplevel, &toplevel_listener, NULL);
+    xdg_toplevel_set_title(toplevel, "Saakvm");
+    xdg_toplevel_set_app_id(toplevel, "saakvm");
+    if (deco_manager) {
+        decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(deco_manager, toplevel);
+        zxdg_toplevel_decoration_v1_add_listener(decoration, &decoration_listener, NULL);
+        zxdg_toplevel_decoration_v1_set_mode(decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
+    }
+    min_top = -1;
+    wl_surface_commit(surface);
+}
+
+static void show_window(int show)
+{
+    if (show == visible)
+        return;
+    visible = show;
+    configured = 0;
+    dirty = 1;
+    if (show) {
+        make_window();
+        return;
+    }
+    if (decoration)
+        zxdg_toplevel_decoration_v1_destroy(decoration);
+    decoration = NULL;
+    xdg_toplevel_destroy(toplevel);
+    xdg_surface_destroy(xsurface);
+    wl_surface_attach(surface, NULL, 0, 0);
+    wl_surface_commit(surface);
+}
+
+/* With a tray icon, closing only hides the window. */
+static void close_window(void)
+{
+    if (sni_shown())
+        show_window(0);
+    else
+        running = 0;
+}
 
 static void update_scale(void)
 {
@@ -1483,19 +1556,10 @@ int main(int argc, char **argv)
     make_cursor();
     surface = wl_compositor_create_surface(compositor);
     wl_surface_add_listener(surface, &surface_listener, NULL);
-    xsurface = xdg_wm_base_get_xdg_surface(wm_base, surface);
-    xdg_surface_add_listener(xsurface, &xsurface_listener, NULL);
-    toplevel = xdg_surface_get_toplevel(xsurface);
-    xdg_toplevel_add_listener(toplevel, &toplevel_listener, NULL);
-    xdg_toplevel_set_title(toplevel, "Saakvm");
-    xdg_toplevel_set_app_id(toplevel, "saakvm");
-    if (deco_manager) {
-        decoration = zxdg_decoration_manager_v1_get_toplevel_decoration(deco_manager, toplevel);
-        zxdg_toplevel_decoration_v1_add_listener(decoration, &decoration_listener, NULL);
-        zxdg_toplevel_decoration_v1_set_mode(decoration, ZXDG_TOPLEVEL_DECORATION_V1_MODE_SERVER_SIDE);
-    }
     load();
-    wl_surface_commit(surface);  /* no buffer yet: asks for the first configure */
+    make_window();
+    sni_open();
+    int was_on = -1;
 #ifdef GUI_SELFTEST
     int tested = 0;
 #endif
@@ -1509,7 +1573,12 @@ int main(int argc, char **argv)
             selftest();
         }
 #endif
-        if (dirty && configured && running)
+        int tray = sni_fd();
+        if (tray >= 0 && was_on != (child > 0)) {
+            was_on = child > 0;
+            tray_icon();
+        }
+        if (dirty && configured && running && visible)
             redraw();
         int blocked = wl_display_flush(display) < 0 && errno == EAGAIN;
         int timeout = -1;
@@ -1518,9 +1587,9 @@ int main(int argc, char **argv)
             timeout = wait < 0 ? 0 : wait > 1000 ? 1000 : (int)wait;
         }
         /* poll() skips negative descriptors, so absent ones need no special case. */
-        struct pollfd fds[3] = {{wl_display_get_fd(display), (short)(POLLIN | (blocked ? POLLOUT : 0)), 0},
-                                {child_err, POLLIN, 0}, {signal_pipe[0], POLLIN, 0}};
-        int n = poll(fds, 3, running ? timeout : 0);
+        struct pollfd fds[4] = {{wl_display_get_fd(display), (short)(POLLIN | (blocked ? POLLOUT : 0)), 0},
+                                {child_err, POLLIN, 0}, {signal_pipe[0], POLLIN, 0}, {tray, POLLIN, 0}};
+        int n = poll(fds, 4, running ? timeout : 0);
         if (n < 0 && errno != EINTR) {
             wl_display_cancel_read(display);
             break;
@@ -1538,6 +1607,19 @@ int main(int argc, char **argv)
         }
         if (n > 0 && (fds[2].revents & POLLIN))
             running = 0;
+        /* Every pass, not only when the socket is readable: libdbus may have queued
+         * messages while it waited for a reply. */
+        for (int action; tray >= 0 && (action = sni_dispatch()) != 0;) {
+            if (action == SNI_TOGGLE)
+                show_window(!visible);
+            else if (action == SNI_SHOW)
+                show_window(1);
+            else if (action == SNI_RUN)
+                click(RUN, 1);
+            else
+                running = 0;
+            dirty = 1;
+        }
         if (repeat_code && kstate && now_ms() >= repeat_at) {
             key_press(repeat_code);
             long long step = repeat_rate > 1000 ? 1 : 1000 / repeat_rate;

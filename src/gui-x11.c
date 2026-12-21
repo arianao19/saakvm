@@ -615,7 +615,7 @@ static void click_grid(int px, int py)
     screens[at].x = x;
     screens[at].y = y;
     selected = at;
-    snprintf(message, sizeof message, "%s at %d,%d. Save to apply.", name, x, y);
+    snprintf(message, sizeof message, "%.32s at %d,%d. Save to apply.", name, x, y);
 }
 
 static void type(XKeyEvent *key)
