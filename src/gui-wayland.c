@@ -324,12 +324,23 @@ static void default_key(char *out)
         snprintf(out, TEXT, "%s/.config/saakvm/pair.key", home ? home : "");
 }
 
+/* What `saakvm config` printed at the last load or save. Save compares it with the file
+ * now, so it never silently overwrites a change made from the shell meanwhile. */
+static char on_disk[SCREENS * 64 + 4096];  /* room for a full layout */
+
+static int read_config(char *out)
+{
+    char *argv[] = {core, "config", NULL};
+    return run_core(argv, out, sizeof on_disk);
+}
+
 static void load(void)
 {
-    static char out[SCREENS * 64 + 4096];  /* room for a full layout */
-    char *argv[] = {core, "config", NULL};
+    static char out[sizeof on_disk];
     default_key(widgets[KEY].text);
-    if (run_core(argv, out, sizeof out) != 0)
+    int status = read_config(out);
+    memcpy(on_disk, out, sizeof out);
+    if (status != 0)
         return;
     static const struct { const char *name; int widget; } map[] = {
         {"mode", MODE}, {"connect", PEER}, {"listen", LISTEN}, {"key", KEY},
@@ -381,8 +392,16 @@ static int save(void)
         argv[argc++] = spec[i];
     }
     argv[argc] = NULL;
+    static char now[sizeof on_disk];
+    read_config(now);
+    if (strcmp(now, on_disk) != 0) {
+        memcpy(on_disk, now, sizeof now);
+        snprintf(message, sizeof message, "Changed outside this window. Save again to overwrite.");
+        return 0;
+    }
     int status = run_core(argv, out, sizeof out);
     if (status == 0) {
+        read_config(on_disk);
         snprintf(message, sizeof message, "Saved.");
         memcpy(loaded, screens, (size_t)nscreens * sizeof *screens);
         nloaded = nscreens;

@@ -1221,6 +1221,34 @@ static int save_config(const Config *config, const char *path)
     return 1;
 }
 
+/* One `run` per config file, so the GUI and a shell cannot both drive this machine's
+ * input. The OS drops the lock when the process ends, however it ends. */
+static int sole_runner(const char *path)
+{
+    char lock[1100];
+    if (snprintf(lock, sizeof lock, "%s.lock", path) >= (int)sizeof lock)
+        return 1;
+#ifdef _WIN32
+    HANDLE h = CreateFileA(lock, GENERIC_WRITE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE || GetLastError() != ERROR_SHARING_VIOLATION)
+        return 1;  /* held until exit; other failures (no directory yet) do not block */
+#else
+    int fd = open(lock, O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
+    if (fd < 0)
+        return 1;  /* no config directory yet, so nothing else runs from it */
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    struct flock whole;
+    memset(&whole, 0, sizeof whole);
+    whole.l_type = F_WRLCK;
+    whole.l_whence = SEEK_SET;
+    if (fcntl(fd, F_SETLK, &whole) == 0 || (errno != EACCES && errno != EAGAIN))
+        return 1;  /* fd stays open: closing it would drop the lock */
+    close(fd);
+#endif
+    fprintf(stderr, "already running with %s\n", path);
+    return 0;
+}
+
 /* run|config [-f FILE] [-m MODE] [-c HOST:PORT] [-l PORT] [-k KEY] [-t FKEY] [-q FKEY|none] [-w] */
 static int configured(int argc, char **argv, int show)
 {
@@ -1288,6 +1316,9 @@ static int configured(int argc, char **argv, int show)
         }
         return config_write(&config, stdout) ? 0 : 1;
     }
+    struct stat st;  /* -f /dev/null, as the tests use it, names no shared settings */
+    if ((!explicit || (stat(file, &st) == 0 && S_ISREG(st.st_mode))) && !sole_runner(file))
+        return 1;
     toggle_key = hid_fkey(config.toggle);
     quit_key = config.quit ? hid_fkey(config.quit) : 0;
     return config.mode == MODE_SERVER ? run_server(&config) : run_client(&config);

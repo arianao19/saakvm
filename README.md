@@ -80,7 +80,10 @@ saakvm run
 F8 moves control between the server and the last client. F12 stops the server. Both keys can
 be changed with `-t` and `-q`. The GUIs (`Saakvm.app`, `saakvm-gui64.exe`, `saakvm-gui-x11`,
 `saakvm-gui-wayland`) edit the same settings, including the screen grid, and start the same
-core. See [saakvm(1)](docs/saakvm.1) for every option.
+core. Only one `run` uses a configuration file at a time, and a GUI will not save over a change
+made from the shell without asking. The Windows and macOS GUIs live in the tray and menu bar;
+the X11 GUI docks in an XEmbed tray when there is one. Wayland has no tray protocol, so the
+Wayland GUI is a window only. See [saakvm(1)](docs/saakvm.1) for every option.
 
 ## Permissions
 
