@@ -866,7 +866,7 @@ static void click(int w, int button)
             snprintf(message, sizeof message, "Click a screen in the grid first.");
             return;
         }
-        snprintf(message, sizeof message, "Removed %s. Save to apply.", screens[i].name);
+        snprintf(message, sizeof message, "Removed %.32s. Save to apply.", screens[i].name);
         screens[i] = screens[--nscreens];
         selected = -1;
     }
