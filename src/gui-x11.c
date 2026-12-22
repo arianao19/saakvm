@@ -672,7 +672,6 @@ static void dock(Display *d)
     e.xclient.data.l[1] = 0;  /* SYSTEM_TRAY_REQUEST_DOCK */
     e.xclient.data.l[2] = (long)tray;
     XSendEvent(d, owner, False, NoEventMask, &e);
-    docked = 1;
 }
 
 static void draw_tray(Display *d, GC gc, XFontStruct *font)
@@ -806,10 +805,13 @@ int main(int argc, char **argv)
                 if (e.type == ConfigureNotify) {
                     tray_w = e.xconfigure.width;
                     tray_h = e.xconfigure.height;
-                } else if (e.type == ReparentNotify && e.xreparent.parent == RootWindow(d, screen)) {
-                    docked = 0;  /* the tray went away: the window is all that is left */
-                    XUnmapWindow(d, tray);
-                    show_window(d, win, 1);
+                } else if (e.type == ReparentNotify) {
+                    /* Docked only once the tray takes the icon; back on root, the tray went away. */
+                    docked = e.xreparent.parent != RootWindow(d, screen);
+                    if (!docked) {
+                        XUnmapWindow(d, tray);
+                        show_window(d, win, 1);
+                    }
                 } else if (e.type == ButtonPress && e.xbutton.button == 3)
                     open_menu(d, e.xbutton.x_root, e.xbutton.y_root);
                 else if (e.type == ButtonPress && e.xbutton.button == 1) {
