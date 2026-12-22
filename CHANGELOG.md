@@ -12,8 +12,9 @@ the configuration file may change between minor versions; such changes are liste
   Left click shows or hides the window, right click opens Start/Stop, Settings and Quit, and
   closing the window leaves it in the tray, as on Windows.
 - The Wayland GUI shows the same icon and menu as a StatusNotifierItem over D-Bus, the tray
-  protocol of KDE, waybar and GNOME's AppIndicator extension. So far tested against a stand-in
-  tray host on weston, not on those desktops. Building it now needs libdbus-1.
+  protocol of KDE, waybar and GNOME's AppIndicator extension. Tested on KDE Plasma 6.6, GNOME 50
+  with AppIndicator 66 and waybar 0.12. On GNOME a left click opens the menu as well. Building it
+  now needs libdbus-1.
 
 ### Fixed
 
