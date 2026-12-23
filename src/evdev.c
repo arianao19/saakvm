@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -63,25 +64,41 @@ static int has_bit(const unsigned long *bits, unsigned bit)
 
 /* ---- capture ---- */
 
-enum { MAX_DEVICES = 32 };
+enum { MAX_DEVICES = 32, RESCAN_MS = 2000 };
 
 typedef struct {
     struct pollfd fds[MAX_DEVICES];
+    unsigned node[MAX_DEVICES];     /* N of /dev/input/eventN */
     int count, grabbed, want_grab;
     int32_t dx, dy;
     uint8_t dropping[MAX_DEVICES];  /* kernel queue overflowed: skip to the next SYN_REPORT */
 } Inputs;
 
-/* Keyboards (have KEY_A) and pointers (have REL_X), excluding our own uinput device. */
+static int is_open(const Inputs *in, unsigned node)
+{
+    for (int i = 0; i < in->count; ++i)
+        if (in->fds[i].fd >= 0 && in->node[i] == node)
+            return 1;
+    return 0;
+}
+
+/* Keyboards (have KEY_A) and pointers (have REL_X), excluding our own uinput device. Called
+ * again later, it adds what was plugged in since. */
 static int open_inputs(Inputs *in)
 {
     DIR *dir = opendir("/dev/input");
     struct dirent *entry;
     if (!dir)
         return 0;
-    while ((entry = readdir(dir)) && in->count < MAX_DEVICES) {
+    while ((entry = readdir(dir))) {
         char path[300], name[256] = "";
-        if (strncmp(entry->d_name, "event", 5) != 0)
+        unsigned node;
+        int slot = 0;
+        while (slot < in->count && in->fds[slot].fd >= 0)
+            ++slot;
+        if (slot == MAX_DEVICES)
+            break;
+        if (sscanf(entry->d_name, "event%u", &node) != 1 || is_open(in, node))
             continue;
         snprintf(path, sizeof path, "/dev/input/%s", entry->d_name);
         int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
@@ -95,7 +112,12 @@ static int open_inputs(Inputs *in)
             close(fd);
             continue;
         }
-        in->fds[in->count++] = (struct pollfd){fd, POLLIN, 0};
+        if (in->grabbed)
+            ioctl(fd, EVIOCGRAB, (void *)1L);
+        in->fds[slot] = (struct pollfd){fd, POLLIN, 0};
+        in->node[slot] = node;
+        in->dropping[slot] = 0;
+        in->count += slot == in->count;
     }
     closedir(dir);
     return in->count;
@@ -156,6 +178,16 @@ static Event translate(Inputs *in, const struct input_event *e)
     return (Event){0};
 }
 
+/* Hands event to the core; returns the delay until its next tick, -1 to stop. */
+static long deliver(Inputs *in, const Capture *capture, Event event)
+{
+    int verdict = capture->event(event);
+    if (verdict & CAPTURE_STOP)
+        return -1;
+    in->want_grab = (verdict & CAPTURE_ACTIVE) != 0;
+    return capture->tick();
+}
+
 int plat_capture(const Capture *capture)
 {
     Inputs in;
@@ -168,7 +200,20 @@ int plat_capture(const Capture *capture)
     }
     long delay = capture->tick();
     int failed = 0;
+    struct stat dir;
+    time_t changed = stat("/dev/input", &dir) == 0 ? dir.st_mtime : 0;
+    uint64_t looked = plat_now_ms();
+    int scans = 0;
     while (delay >= 0) {
+        if (plat_now_ms() - looked >= RESCAN_MS) {
+            looked = plat_now_ms();
+            if (stat("/dev/input", &dir) == 0 && dir.st_mtime != changed) {
+                changed = dir.st_mtime;
+                scans = 3;  /* udev grants access a moment after the node appears */
+            }
+            if (scans && scans--)
+                open_inputs(&in);
+        }
         int ready = poll(in.fds, (nfds_t)in.count, delay > 1000 ? 1000 : (int)delay);
         if (ready < 0 && errno != EINTR) {
             failed = 1;
@@ -182,6 +227,7 @@ int plat_capture(const Capture *capture)
             if (in.fds[i].revents & (POLLERR | POLLHUP | POLLNVAL)) {
                 close(in.fds[i].fd);
                 in.fds[i].fd = -1;  /* unplugged; poll ignores negative fds */
+                delay = deliver(&in, capture, (Event){RESET, 0, 0, 0});  /* releases it had queued are gone */
                 continue;
             }
             if (!(in.fds[i].revents & POLLIN))
@@ -208,13 +254,8 @@ int plat_capture(const Capture *capture)
                 }
                 if (!event.kind)
                     continue;
-                int verdict = capture->event(event);
-                if (verdict & CAPTURE_STOP) {
-                    delay = -1;
+                if ((delay = deliver(&in, capture, event)) < 0)
                     break;
-                }
-                in.want_grab = (verdict & CAPTURE_ACTIVE) != 0;
-                delay = capture->tick();
             }
         }
         /* Grab only once every key is up, or the compositor keeps a key it saw pressed stuck. */
@@ -227,8 +268,6 @@ int plat_capture(const Capture *capture)
             close(in.fds[i].fd);
     return failed;
 }
-
-/* ---- injection ---- */
 
 /* ---- desktop ---- */
 

@@ -33,6 +33,9 @@ void encode(uint8_t out[FRAME_SIZE], Event event);
 int decode(Event *out, const uint8_t in[FRAME_SIZE]);
 int apply(Held *held, Event event, Emit emit, void *context);
 int release(Held *held, Emit emit, void *context);
+/* The 8 bytes a NAME or CLIP_DATA frame carries in x and y; pack pads a short tail with zeros. */
+void pack(Event *event, const uint8_t *data, size_t size);
+void unpack(uint8_t *out, size_t size, Event event);
 int text_valid(const uint8_t *text, size_t size);  /* clipboard text: UTF-8 without NUL */
 
 #endif

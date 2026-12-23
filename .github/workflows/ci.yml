@@ -18,7 +18,7 @@ jobs:
       - run: make test
       - run: make sanitize
       - run: make test-ei
-      - run: make evdev x11 saakvm-gui-x11 saakvm-gui-wayland
+      - run: make evdev x11 saakvm-gui-x11 saakvm-gui-wayland test-gui
       - run: make win32 win64 gui-win32 gui-win64
       - run: mandoc -T lint -W warning docs/saakvm.1
 
@@ -26,7 +26,7 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: make test saakvm saakvm-gui test-mac
+      - run: make test saakvm saakvm-gui test-mac test-gui
       - run: make sanitize
 
   freebsd:

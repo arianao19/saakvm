@@ -76,6 +76,10 @@ static void watch_parent(void)
 static BOOL WINAPI console_stop(DWORD type)
 {
     stop((int)type);
+    /* On a closed console Windows ends the process as soon as this returns, or after 5 s; main
+     * returns well before that and lets go of held input first. */
+    if (type != CTRL_C_EVENT && type != CTRL_BREAK_EVENT)
+        Sleep(INFINITE);
     return TRUE;
 }
 #endif
@@ -309,8 +313,6 @@ static int read_frame(uint8_t out[FRAME_SIZE], int idle)
     return 1;
 }
 
-static int put_frame(const uint8_t frame[FRAME_SIZE]);
-
 /* Client: only text copied while the pointer was here goes back, as in Barrier. */
 static int client_clipboard(Event event, void *context)
 {
@@ -319,8 +321,9 @@ static int client_clipboard(Event event, void *context)
         clip.used = 0;
         clip.receiving = 1;
     } else if (event.kind == CLIP_DATA && clip.receiving) {
-        for (int b = 0; b < 8 && clip.used < clip.size; ++b)
-            clip.in[clip.used++] = (uint8_t)((uint32_t)(b < 4 ? event.x : event.y) >> (24 - 8 * (b % 4)));
+        uint32_t left = clip.size - clip.used;
+        unpack(clip.in + clip.used, left, event);
+        clip.used += left < 8 ? left : 8;
     } else if (event.kind == ABS && !clip.entered) {
         long n = plat_clip_get(context, (char *)clip.out, CLIP_MAX);
         clip.baseline = n >= 0 ? text_hash(clip.out, (size_t)n) : 0;
@@ -336,13 +339,7 @@ static int client_clipboard(Event event, void *context)
                 return 0;
             for (long at = 0; at < n; at += 8) {
                 Event part = {CLIP_DATA, 0, 0, 0};
-                for (int b = 0; b < 8; ++b) {
-                    uint8_t byte = at + b < n ? clip.out[at + b] : 0;
-                    if (b < 4)
-                        part.x = (int32_t)((uint32_t)part.x << 8 | byte);
-                    else
-                        part.y = (int32_t)((uint32_t)part.y << 8 | byte);
-                }
+                pack(&part, clip.out + at, (size_t)(n - at));
                 encode(frame, part);
                 if (!put_frame(frame))
                     return 0;
@@ -382,6 +379,7 @@ static int receive_stream(Emit emit, void *context)
     const char *why = "release failed";
     uint64_t echoed = plat_now_ms();
     partial_used = 0;
+    clip.receiving = clip.entered = 0;  /* a broken session can leave both set */
     while ((status = read_frame(frame, first)) != 0) {
         if (status == -2) {
             /* Release held input after 1 s of silence but keep the session for Wi-Fi stalls. */
@@ -495,6 +493,7 @@ static void drop(int i, const char *why)
         fprintf(stderr, "client %s left (%s)\n", c->name, why);
     if (server.active == i) {
         server.active = -1;
+        server.mods = 0;  /* as in enter(): their release here may go unseen */
         memset(&server.held, 0, sizeof server.held);
         fputs("pointer on server\n", stderr);
     }
@@ -588,27 +587,19 @@ static void push_clip(int i)
         return;
     }
     server.q_client = i;
-    uint8_t frame[FRAME_SIZE];
-    for (uint32_t at = 0; at <= server.clip_size + 7; at += 8) {
-        Event part = {CLIP, 0, (int32_t)server.clip_size, 0};
-        if (at) {
-            part = (Event){CLIP_DATA, 0, 0, 0};
-            for (uint32_t b = 0; b < 8; ++b) {
-                uint8_t byte = at - 8 + b < server.clip_size ? server.clip[at - 8 + b] : 0;
-                if (b < 4)
-                    part.x = (int32_t)((uint32_t)part.x << 8 | byte);
-                else
-                    part.y = (int32_t)((uint32_t)part.y << 8 | byte);
-            }
-            if (at - 8 >= server.clip_size)
-                break;
-        }
+    Event part = {CLIP, 0, (int32_t)server.clip_size, 0};
+    for (uint32_t at = 0;; at += 8) {
+        uint8_t frame[FRAME_SIZE];
         encode(frame, part);
         if (!seal(&c->session, server.queue + server.q_tail, frame)) {
             drop(i, "seal");
             return;
         }
         server.q_tail += RECORD_SIZE;
+        if (at >= server.clip_size)
+            break;
+        part.kind = CLIP_DATA;
+        pack(&part, server.clip + at, server.clip_size - at);
     }
     c->clip_hash = server.clip_hash;
     c->clip_has = 1;
@@ -631,15 +622,23 @@ static void clip_now(const uint8_t *text, uint32_t size, uint64_t hash)
     }
 }
 
+/* The pointer can go to client i. */
+static int placed(int i)
+{
+    const Client *c = &server.client[i];
+    return c->fd >= 0 && c->state == RUNNING && c->cell >= 0;
+}
+
 /* Client at grid cell gx,gy: index, -2 for this screen, -1 for none. */
 static int screen_at(int gx, int gy)
 {
     if (!gx && !gy)
         return -2;
     for (int i = 0; i < server.count; ++i) {
-        const Client *c = &server.client[i];
-        if (c->fd >= 0 && c->state == RUNNING && c->cell >= 0
-            && server.config->screen[c->cell].x == gx && server.config->screen[c->cell].y == gy)
+        if (!placed(i))
+            continue;
+        const Screen *s = &server.config->screen[server.client[i].cell];
+        if (s->x == gx && s->y == gy)
             return i;
     }
     return -1;
@@ -760,10 +759,9 @@ static int server_decide(Event event)
         }
         /* Back to the last client; before any crossing, to the first placed one. */
         int to = server.last;
-        if (to < 0 || server.client[to].fd < 0 || server.client[to].state != RUNNING || server.client[to].cell < 0)
-            for (to = 0; to < server.count; ++to)
-                if (server.client[to].fd >= 0 && server.client[to].state == RUNNING && server.client[to].cell >= 0)
-                    break;
+        if (to < 0 || !placed(to))
+            for (to = 0; to < server.count && !placed(to); ++to)
+                ;
         if (to < server.count)
             enter(to, server.client[to].width / 2, server.client[to].height / 2);
         return CAPTURE_SWALLOW;
@@ -821,8 +819,8 @@ static void greet(int i, Event event)
         drop(i, "bad greeting");
         return;
     }
-    for (int b = 0; b < 8 && c->name_used < length; ++b, ++c->name_used)
-        c->name[c->name_used] = (char)((uint32_t)(b < 4 ? event.x : event.y) >> (24 - 8 * (b % 4)));
+    unpack((uint8_t *)c->name + c->name_used, length - c->name_used, event);
+    c->name_used += 8;
     if (c->name_used < length)
         return;
     if (!config_name_ok(c->name)) {
@@ -900,9 +898,9 @@ static int client_input(int i, uint64_t now)
                     server.in_used = 0;
                 }
             } else if (event.kind == CLIP_DATA && server.in_from == i) {
-                for (int b = 0; b < 8 && server.in_used < server.in_size; ++b)
-                    server.incoming[server.in_used++] =
-                        (uint8_t)((uint32_t)(b < 4 ? event.x : event.y) >> (24 - 8 * (b % 4)));
+                uint32_t left = server.in_size - server.in_used;
+                unpack(server.incoming + server.in_used, left, event);
+                server.in_used += left < 8 ? left : 8;
             } else if (event.kind != PING && event.kind != CLIP_DATA)
                 drop(i, "unexpected frame");
             if (c->fd >= 0 && server.in_from == i && server.in_used == server.in_size) {
@@ -1147,13 +1145,8 @@ static int run_client(const Config *config)
         encode(frame, (Event){HELLO, (uint16_t)length, width, height});
         int ok = put_frame(frame);
         for (size_t at = 0; ok && at < length; at += 8) {
-            uint8_t chunk[8] = {0};
-            memcpy(chunk, name + at, length - at < 8 ? length - at : 8);
             Event part = {NAME, (uint16_t)at, 0, 0};
-            for (int b = 0; b < 4; ++b) {
-                part.x = (int32_t)((uint32_t)part.x << 8 | chunk[b]);
-                part.y = (int32_t)((uint32_t)part.y << 8 | chunk[b + 4]);
-            }
+            pack(&part, (const uint8_t *)name + at, length - at);
             encode(frame, part);
             ok = put_frame(frame);
         }
@@ -1350,6 +1343,11 @@ int main(int argc, char **argv)
     sigemptyset(&on_stop.sa_mask);
     if (sigaction(SIGINT, &on_stop, NULL) != 0 || sigaction(SIGTERM, &on_stop, NULL) != 0
         || signal(SIGPIPE, SIG_IGN) == SIG_ERR)
+        return 1;
+    /* A closed terminal must let go of held input too; nohup's SIG_IGN stays. */
+    struct sigaction hangup;
+    if (sigaction(SIGHUP, NULL, &hangup) != 0
+        || (hangup.sa_handler != SIG_IGN && sigaction(SIGHUP, &on_stop, NULL) != 0))
         return 1;
     if (gui && (parent = strtol(gui, NULL, 10)) != (long)getppid())
         return 1;

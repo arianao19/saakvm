@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <dlfcn.h>
+#include <poll.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -84,6 +85,7 @@ typedef struct {
     DBusConnection *bus;
     char session[256], sender[128];
     unsigned edges, token;
+    int stale;  /* the zones changed after portal_arm last asked for them */
     uint32_t zone_set;
     int32_t zone[ZONES][4], zones;  /* x, y, width, height */
 } Portal;
@@ -105,8 +107,10 @@ static void entry(Iter *dict, const char *key, int type, const char *signature, 
 static DBusMessage *start(Portal *p, const char *method, Iter *args, Iter *dict, char *request, size_t size)
 {
     DBusMessage *m = d.new_call(DESKTOP, DESKTOP_PATH, CAPTURE, method);
-    if (!m)
-        return NULL;
+    if (!m) {
+        fputs("Input capture portal: out of memory\n", stderr);
+        exit(1);
+    }
     d.init_append(m, args);
     if (strcmp(method, "CreateSession") == 0) {
         const char *parent = "";
@@ -139,14 +143,20 @@ static DBusMessage *call(Portal *p, DBusMessage *m, const char *what)
     return reply;
 }
 
-/* Waits for the Response on a request path: the portal may ask the user first. */
+/* Drops a message nobody waits for, but remembers that it said the zones changed. */
+static void discard(Portal *p, DBusMessage *m)
+{
+    p->stale |= d.is_signal(m, CAPTURE, "ZonesChanged") != 0;
+    d.unref(m);
+}
+
+/* Waits for the Response on a request path: the portal may ask the user first. A signal here
+ * is Ctrl-C or the GUI's Stop, so it ends the wait. */
 static DBusMessage *response(Portal *p, const char *request, const char *what)
 {
     uint64_t deadline = plat_now_ms() + 120000;
-    for (uint64_t now = plat_now_ms(); now < deadline; now = plat_now_ms()) {
-        if (!d.read_write(p->bus, (int)(deadline - now > 500 ? 500 : deadline - now)))
-            break;
-        DBusMessage *m;
+    do {
+        DBusMessage *m;  /* first what came along with the call's reply */
         while ((m = d.pop(p->bus))) {
             if (d.is_signal(m, REQUEST, "Response") && strcmp(d.path(m), request) == 0) {
                 Iter it;
@@ -159,9 +169,12 @@ static DBusMessage *response(Portal *p, const char *request, const char *what)
                 d.unref(m);
                 return NULL;
             }
-            d.unref(m);  /* nothing else is expected before the session runs */
+            discard(p, m);
         }
-    }
+        struct pollfd fd = {portal_fd(p), POLLIN, 0};
+        if (poll(&fd, 1, 500) < 0)
+            return NULL;
+    } while (d.read_write(p->bus, 0) && plat_now_ms() < deadline);
     fprintf(stderr, "Input capture portal: %s timed out\n", what);
     return NULL;
 }
@@ -409,7 +422,18 @@ static int simple(Portal *p, const char *method, int release, uint32_t activatio
 int portal_arm(void *portal)
 {
     Portal *p = portal;
-    return get_zones(p) && set_barriers(p) && simple(p, "Enable", 0, 0, 0, 0);
+    int ok = 0;
+    /* Docking changes the zones more than once: barriers for older ones are refused or gone. */
+    for (int tries = 0; tries < 5; ++tries) {
+        p->stale = 0;
+        ok = get_zones(p) && set_barriers(p) && simple(p, "Enable", 0, 0, 0, 0);
+        DBusMessage *m;
+        while (!ok && (m = d.pop(p->bus)))
+            discard(p, m);
+        if (!p->stale)
+            break;
+    }
+    return ok;
 }
 
 void *portal_open(unsigned edges)
@@ -468,7 +492,7 @@ int portal_fd(void *portal)
 int portal_next(void *portal, PortalSignal *out)
 {
     Portal *p = portal;
-    d.read_write(p->bus, 0);
+    int up = d.read_write(p->bus, 0);
     DBusMessage *m;
     while ((m = d.pop(p->bus))) {
         static const char *const names[] = {NULL, "Activated", "Deactivated", "Disabled", "ZonesChanged"};
@@ -488,7 +512,8 @@ int portal_next(void *portal, PortalSignal *out)
         }
         d.unref(m);
     }
-    return 0;
+    *out = (PortalSignal){PORTAL_DISABLED, 0, 0, 0, 0};
+    return !up;  /* without the bus no edge reports again */
 }
 
 void portal_release(void *portal, uint32_t activation, double x, double y)

@@ -902,9 +902,13 @@ static void peers_script(void)
     peer_expect(&a4, CLIP, 0, 5, 0);
     peer_expect(&a4, CLIP_DATA, 0, 'h' << 24 | 'e' << 16 | 'l' << 8 | 'l', 'o' << 24);
     peer_expect(&a4, ABS, 0, 0, 234);  /* 300 * 600 / 768 */
+    /* Shift is down there when it goes; X11 never shows its release here, so the next client
+     * must not get it. */
+    assert(event(KEY_DOWN, 0xE1, 0, 0) == SWALLOW_ACTIVE);
     reset_close(a4.fd);
     pause_ms(50);
     assert(event(KEY_DOWN, 4, 0, 0) == CAPTURE_SWALLOW && event(KEY_UP, 4, 0, 0) == 0);
+    assert(server.active == -1 && !server.mods);
     heard("client a connected 800x600 at 1,0\npointer on a\nclient a left (stalled or gone)\npointer on server\n");
 
     /* A 256 KB text for a client that does not read stays queued. Crossing to another client
@@ -1126,6 +1130,25 @@ static void receive_ends(void)
     assert(receive_stream(inject, NULL) == 1);
     heard("Input session ended: clipboard reply failed.\n");
     close_link();
+
+    /* The link breaks with the pointer here. Text copied before it comes back stays here: the
+     * reply to ABS and RESET is nothing. */
+    open_link();
+    send_event((Event){ABS, 0, 1, 1});
+    assert(shutdown(SOCK(sent_on), 1) == 0);  /* SHUT_WR, SD_SEND */
+    assert(receive_stream(inject, NULL) == 0);
+    close_link();
+    memcpy(clipboard, "secret", 6);
+    clipboard_size = 6;
+    open_link();
+    send_event((Event){ABS, 0, 1, 1});
+    send_event((Event){RESET, 0, 0, 0});
+    assert(shutdown(SOCK(sent_on), 1) == 0);
+    assert(receive_stream(inject, NULL) == 0);
+    assert(shutdown(SOCK(link_fd), 1) == 0);
+    assert(recv(SOCK(sent_on), (char *)record, RECORD_SIZE, 0) == 0);
+    close_link();
+    heard("");
     memset(&clip, 0, sizeof clip);
 }
 
@@ -2066,7 +2089,7 @@ static void lossy_client(unsigned port, const char *key)
 static void lossy_client_end(void)
 {
     int status, done = 0;
-    kill(lossy_pid, SIGTERM);
+    kill(lossy_pid, SIGHUP);  /* its terminal closed: held keys must still be let go */
     for (int i = 0; i < 300 && !done; ++i) {
         done = waitpid(lossy_pid, &status, WNOHANG) == lossy_pid;
         if (!done)

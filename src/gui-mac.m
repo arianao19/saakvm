@@ -39,11 +39,9 @@ static int run_core(NSArray *arguments, NSString **output, NSString **error)
     return status;
 }
 
-/* Everything `saakvm config` prints, errors included, to tell whether the file changed. */
-static NSString *read_config(void)
+/* Everything `saakvm config` printed, errors included, to tell whether the file changed. */
+static NSString *printed(NSString *out, NSString *err)
 {
-    NSString *out = nil, *err = nil;
-    run_core([NSArray arrayWithObject:@"config"], &out, &err);
     return [NSString stringWithFormat:@"%@\n%@", out ? out : @"", err ? err : @""];
 }
 
@@ -399,6 +397,19 @@ static BOOL valid_name(NSString *name)
     ++count;
 }
 
+/* The layout on disk is now the one in `saakvm config`'s output; the one shown stays, so the
+   next save undoes the difference. */
+- (void)replaced:(NSString *)config
+{
+    [loaded removeAllObjects];
+    for (NSString *row in [config componentsSeparatedByString:@"\n"]) {
+        NSArray *f = [row componentsSeparatedByString:@" "];
+        if ([f count] == 5 && [row hasPrefix:@"screen = "])
+            [loaded setObject:[NSString stringWithFormat:@"%@ %@", [f objectAtIndex:3], [f objectAtIndex:4]]
+                       forKey:[f objectAtIndex:2]];
+    }
+}
+
 /* Removes first, then places: dropping every moved screen before re-placing
    it lets screens swap cells without tripping the core's one-per-cell check.
    Only changes are sent; restating a big layout overflows the core's option limit. */
@@ -596,7 +607,7 @@ static BOOL valid_name(NSString *name)
     NSString *out = nil, *err = nil;
     int failed = run_core([NSArray arrayWithObject:@"config"], &out, &err) != 0;
     [onDisk release];
-    onDisk = [[NSString stringWithFormat:@"%@\n%@", out ? out : @"", err ? err : @""] retain];
+    onDisk = [printed(out, err) retain];
     if (!failed) {
         for (NSString *line in [out componentsSeparatedByString:@"\n"]) {
             NSRange eq = [line rangeOfString:@" = "];
@@ -756,20 +767,22 @@ static BOOL valid_name(NSString *name)
     [args addObject:@"-n"];
     [args addObject:[clientName stringValue]];
     [layout addArguments:args];
-    NSString *now = read_config();
+    NSString *out = nil, *err = nil;
+    run_core([NSArray arrayWithObject:@"config"], &out, &err);
+    NSString *now = printed(out, err);
     if (![now isEqualToString:onDisk]) {  /* never silently overwrite a change from the shell */
         [onDisk release];
         onDisk = [now retain];
+        [layout replaced:out];
         [message setStringValue:@"Changed outside this window. Save again to overwrite."];
         return NO;
     }
-    NSString *err = nil;
-    if (run_core(args, NULL, &err) != 0) {
+    if (run_core(args, &out, &err) != 0) {
         [message setStringValue:[err length] ? err : @"Cannot save settings"];
         return NO;
     }
     [onDisk release];
-    onDisk = [read_config() retain];
+    onDisk = [printed(out, err) retain];  /* -w prints what it wrote, as `config` would */
     [window orderOut:nil];
     if (core) {
         [self stop];
@@ -899,13 +912,6 @@ static BOOL valid_name(NSString *name)
         [self start];
 }
 
-- (void)quit:(id)sender
-{
-    (void)sender;
-    [self stop];
-    [NSApp terminate:nil];
-}
-
 - (void)applicationDidFinishLaunching:(NSNotification *)note
 {
     (void)note;
@@ -917,7 +923,7 @@ static BOOL valid_name(NSString *name)
     toggleItem = [menu addItemWithTitle:@"Start" action:@selector(toggle:) keyEquivalent:@""];
     [[menu addItemWithTitle:@"Settings…" action:@selector(openSettings:) keyEquivalent:@","] setTarget:self];
     [menu addItem:[NSMenuItem separatorItem]];
-    [[menu addItemWithTitle:@"Quit Saakvm" action:@selector(quit:) keyEquivalent:@"q"] setTarget:self];
+    [[menu addItemWithTitle:@"Quit Saakvm" action:@selector(terminate:) keyEquivalent:@"q"] setTarget:NSApp];
     [toggleItem setTarget:self];
     item = [[[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength] retain];
     [item setHighlightMode:YES];

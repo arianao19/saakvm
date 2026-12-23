@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -165,6 +166,7 @@ void plat_clip_set(void *context, const char *text, size_t size)
     int null = open("/dev/null", O_RDWR);  /* stderr may be the GUI's pipe: holding it hides the core's exit */
     for (int fd = 0; null >= 0 && fd < 3; ++fd)
         dup2(null, fd);
+    signal(SIGTERM, SIG_DFL);  /* the core's handler only sets a flag nobody reads here */
     Display *d = XOpenDisplay(NULL);
     if (!d)
         _exit(1);
@@ -385,8 +387,10 @@ int plat_capture(const Capture *capture)
         Window root, child;
         int rx, ry, wx, wy;
         unsigned mask;
-        if (capture->track_pointer && !g.grabbed && (raw < 0 || moved) && !(moved = 0)
-            && XQueryPointer(g.display, g.root, &root, &child, &rx, &ry, &wx, &wy, &mask)) {
+        int look = capture->track_pointer && !g.grabbed && (raw < 0 || moved);
+        if (look)
+            moved = 0;
+        if (look && XQueryPointer(g.display, g.root, &root, &child, &rx, &ry, &wx, &wy, &mask)) {
             px = rx;
             py = ry;
             dx = px - last_x;
@@ -467,7 +471,9 @@ int plat_capture(const Capture *capture)
             }
             if ((verdict & CAPTURE_ACTIVE) && !g.grabbed)
                 grab(&g);
-            else if (!(verdict & CAPTURE_ACTIVE) && g.grabbed) {
+            else if (!(verdict & CAPTURE_ACTIVE) && g.grabbed
+                     && !g.down[hid_to_x11[capture->hotkeys[0] & 0xFF]]) {
+                /* Not while the toggle key is down: its repeats would arrive as new presses. */
                 ungrab(&g);
                 resync = 1;
             }

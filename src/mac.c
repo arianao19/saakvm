@@ -17,20 +17,19 @@
 #define EVENT_MARK INT64_C(0x5341414b564d)
 
 typedef struct {
-    uint8_t hid;
     CGEventFlags device, group;
 } Modifier;
 
 /* Indexed by HID usage - 0xE0 (left ctrl, shift, alt, gui, then right). */
 static const Modifier modifiers[8] = {
-    {0xE0, NX_DEVICELCTLKEYMASK, kCGEventFlagMaskControl},
-    {0xE1, NX_DEVICELSHIFTKEYMASK, kCGEventFlagMaskShift},
-    {0xE2, NX_DEVICELALTKEYMASK, kCGEventFlagMaskAlternate},
-    {0xE3, NX_DEVICELCMDKEYMASK, kCGEventFlagMaskCommand},
-    {0xE4, NX_DEVICERCTLKEYMASK, kCGEventFlagMaskControl},
-    {0xE5, NX_DEVICERSHIFTKEYMASK, kCGEventFlagMaskShift},
-    {0xE6, NX_DEVICERALTKEYMASK, kCGEventFlagMaskAlternate},
-    {0xE7, NX_DEVICERCMDKEYMASK, kCGEventFlagMaskCommand},
+    {NX_DEVICELCTLKEYMASK, kCGEventFlagMaskControl},
+    {NX_DEVICELSHIFTKEYMASK, kCGEventFlagMaskShift},
+    {NX_DEVICELALTKEYMASK, kCGEventFlagMaskAlternate},
+    {NX_DEVICELCMDKEYMASK, kCGEventFlagMaskCommand},
+    {NX_DEVICERCTLKEYMASK, kCGEventFlagMaskControl},
+    {NX_DEVICERSHIFTKEYMASK, kCGEventFlagMaskShift},
+    {NX_DEVICERALTKEYMASK, kCGEventFlagMaskAlternate},
+    {NX_DEVICERCMDKEYMASK, kCGEventFlagMaskCommand},
 };
 
 static int is_modifier(uint16_t hid)
@@ -143,8 +142,8 @@ typedef struct {
     CFMachPortRef tap;
     CFRunLoopTimerRef timer;
     const Capture *capture;
-    int failed, frozen;
-    uint8_t local[256];  /* key-downs the local OS saw; their ups must reach it too */
+    int frozen;
+    uint8_t local[256 + 3];  /* keys, then buttons, whose press the local OS saw: it must get the release too */
 } Tap;
 
 /* While input belongs to a peer the cursor stays put; deltas keep arriving. */
@@ -216,6 +215,8 @@ static CGEventRef on_tap(CGEventTapProxy proxy, CGEventType type, CGEventRef eve
     (void)proxy;
     Tap *tap = context;
     if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        /* Releases may have passed unseen meanwhile, and a peer would hold those keys for good. */
+        tap->capture->event((Event){RESET, 0, 0, 0});
         CGEventTapEnable(tap->tap, true);
         return event;
     }
@@ -234,10 +235,11 @@ static CGEventRef on_tap(CGEventTapProxy proxy, CGEventType type, CGEventRef eve
     } else {
         rearm(tap, tap->capture->tick());
     }
-    if (keyboard && !caps && translated.kind == KEY_DOWN)
-        tap->local[translated.code & 0xFF] = !(verdict & CAPTURE_SWALLOW);
-    else if (keyboard && translated.kind == KEY_UP && tap->local[translated.code & 0xFF]) {
-        tap->local[translated.code & 0xFF] = 0;
+    uint8_t *local = &tap->local[keyboard ? translated.code & 0xFF : 256 + translated.code];
+    if ((translated.kind == KEY_DOWN && !caps) || translated.kind == BUTTON_DOWN)
+        *local = !(verdict & CAPTURE_SWALLOW);
+    else if ((translated.kind == KEY_UP || translated.kind == BUTTON_UP) && *local) {
+        *local = 0;
         return event;
     }
     return verdict & CAPTURE_SWALLOW ? NULL : event;
@@ -263,7 +265,7 @@ static CGEventMask capture_mask(void)
 
 int plat_capture(const Capture *capture)
 {
-    Tap tap = {NULL, NULL, capture, 0, 0, {0}};
+    Tap tap = {NULL, NULL, capture, 0, {0}};
     tap.tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap,
                                kCGEventTapOptionDefault, capture_mask(), on_tap, &tap);
     if (!tap.tap) {
@@ -302,7 +304,7 @@ int plat_capture(const Capture *capture)
     }
     CFMachPortInvalidate(tap.tap);
     CFRelease(tap.tap);
-    return !ready || tap.failed;
+    return !ready;
 }
 
 /* ---- injection ---- */
@@ -386,7 +388,7 @@ static CGEventRef mouse_event(Injector *injector, Event input)
             CGEventSetIntegerValueField(event, kCGMouseEventClickState, injector->clicks[b] ? injector->clicks[b] : 1);
         return event;
     }
-    CGRect bounds = input.kind == ABS ? desktop() : CGDisplayBounds(CGMainDisplayID());
+    CGRect bounds = desktop();
     if (input.kind == ABS) {
         point.x = CGRectGetMinX(bounds) + input.x;
         point.y = CGRectGetMinY(bounds) + input.y;

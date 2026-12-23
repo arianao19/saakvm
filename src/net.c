@@ -29,7 +29,10 @@
 #define fsync _commit
 typedef long suseconds_t;  /* type of Winsock timeval.tv_usec */
 #define lstat stat  /* no lstat; the regular-file and size checks still apply */
+/* Bytes go through recv() here: read() does not take sockets. */
+#define read_socket(fd, buf, size) recv((SOCKET)(fd), (char *)(buf), (int)(size), 0)
 #else
+#define read_socket read
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -46,6 +49,11 @@ typedef long suseconds_t;  /* type of Winsock timeval.tv_usec */
 
 #include "monocypher.h"
 #include "net.h"
+
+/* Only a missing flag: core.c ignores SIGPIPE, and macOS has SO_NOSIGPIPE (tune_socket). */
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 
 int random_bytes(uint8_t *buf, size_t size)
 {
@@ -373,12 +381,7 @@ int send_all(int fd, const uint8_t *buf, size_t size)
 {
     size_t used = 0;
     while (used < size) {
-        ssize_t n;
-#ifdef MSG_NOSIGNAL
-        n = send(fd, buf + used, size - used, MSG_NOSIGNAL);
-#else
-        n = send(fd, buf + used, size - used, 0);
-#endif
+        ssize_t n = send(fd, buf + used, size - used, MSG_NOSIGNAL);
         if (n < 0 && errno == EINTR)
             continue;
         if (n <= 0)
@@ -434,12 +437,7 @@ static int send_deadline(int fd, const uint8_t *buf, size_t size, uint64_t deadl
             return 0;
         if (n <= 0)
             continue;
-        ssize_t c;
-#ifdef MSG_NOSIGNAL
-        c = send(fd, buf + used, size - used, MSG_NOSIGNAL);
-#else
-        c = send(fd, buf + used, size - used, 0);
-#endif
+        ssize_t c = send(fd, buf + used, size - used, MSG_NOSIGNAL);
         if (c < 0 && INTERRUPTED)
             continue;
         if (c <= 0)
@@ -465,12 +463,8 @@ static int recv_deadline(int fd, uint8_t *buf, size_t size, uint64_t deadline)
             return 0;
         if (n <= 0)
             continue;
-#ifdef _WIN32
-        ssize_t c = recv((SOCKET)fd, (char *)buf + used, (int)(size - used), 0);
-#else
-        ssize_t c = read(fd, buf + used, size - used);
-#endif
-        if (c < 0 && errno == EINTR)
+        ssize_t c = read_socket(fd, buf + used, size - used);
+        if (c < 0 && INTERRUPTED)
             continue;
         if (c <= 0)
             return 0;
@@ -620,15 +614,20 @@ int handshake_answer(Session *s, uint8_t tag_peer[TAG_SIZE], uint8_t reply[48],
     return ok;
 }
 
-int net_nonblocking(int fd)
+static int set_blocking(int fd, int on)
 {
 #ifdef _WIN32
-    u_long one = 1;
-    return ioctlsocket((SOCKET)fd, FIONBIO, &one) == 0;
+    u_long off = !on;
+    return ioctlsocket((SOCKET)fd, FIONBIO, &off) == 0;
 #else
     int flags = fcntl(fd, F_GETFL);
-    return flags >= 0 && fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+    return flags >= 0 && fcntl(fd, F_SETFL, on ? flags & ~O_NONBLOCK : flags | O_NONBLOCK) == 0;
 #endif
+}
+
+int net_nonblocking(int fd)
+{
+    return set_blocking(fd, 0);
 }
 
 int net_accept_socket(int listener)
@@ -654,11 +653,7 @@ static int would_block(void)
 
 long net_recv(int fd, uint8_t *buf, size_t size)
 {
-#ifdef _WIN32
-    long n = recv((SOCKET)fd, (char *)buf, (int)size, 0);
-#else
-    long n = (long)read(fd, buf, size);
-#endif
+    long n = (long)read_socket(fd, buf, size);
     if (n > 0)
         return n;
     return n < 0 && would_block() ? 0 : -1;
@@ -666,11 +661,7 @@ long net_recv(int fd, uint8_t *buf, size_t size)
 
 long net_send_some(int fd, const uint8_t *buf, size_t size)
 {
-#ifdef MSG_NOSIGNAL
     long n = (long)send(fd, buf, size, MSG_NOSIGNAL);
-#else
-    long n = (long)send(fd, buf, size, 0);
-#endif
     if (n >= 0)
         return n;
     return would_block() ? 0 : -1;
@@ -678,12 +669,7 @@ long net_send_some(int fd, const uint8_t *buf, size_t size)
 
 int net_send_now(int fd, const uint8_t *buf, size_t size)
 {
-#ifdef MSG_NOSIGNAL
-    long n = (long)send(fd, buf, size, MSG_NOSIGNAL);
-#else
-    long n = (long)send(fd, buf, size, 0);
-#endif
-    return n == (long)size;
+    return net_send_some(fd, buf, size) == (long)size;
 }
 
 int net_poll(const int *fds, int count, uint8_t *readable)
@@ -727,17 +713,6 @@ int net_accept(int listener, const uint8_t psk[KEY_SIZE], Session *s)
 
 /* A blocking connect to a dead host waits ~75-130 s; reconnecting clients need an answer sooner. */
 enum { CONNECT_MS = 3000 };
-
-static int set_blocking(int fd, int on)
-{
-#ifdef _WIN32
-    u_long off = !on;
-    return ioctlsocket((SOCKET)fd, FIONBIO, &off) == 0;
-#else
-    int flags = fcntl(fd, F_GETFL);
-    return flags >= 0 && fcntl(fd, F_SETFL, on ? flags & ~O_NONBLOCK : flags | O_NONBLOCK) == 0;
-#endif
-}
 
 #ifdef _WIN32
 /* Windows answers a RST to its SYN by sending the SYN again (twice by default), so a closed

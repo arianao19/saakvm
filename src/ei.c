@@ -198,8 +198,10 @@ static void pump(Ei *e)
         f.oeffis_dispatch(e->portal);
         int type;
         while ((type = f.oeffis_event(e->portal)) != OEFFIS_NONE)
-            if (type == OEFFIS_CLOSED || type == OEFFIS_DISCONNECTED)
+            if ((type == OEFFIS_CLOSED || type == OEFFIS_DISCONNECTED) && !e->refused) {
                 e->dead = e->refused = 1;  /* the user ended sharing or the portal went away */
+                fputs("Remote input was stopped on this desktop; restart saakvm to share again.\n", stderr);
+            }
     }
     f.dispatch(e->ei);
     struct ei_event *event;
@@ -334,12 +336,7 @@ int ei_inject(void *context, Event input)
         /* A restarted compositor is retried at most every 5 s. A portal the user closed is
          * not: asking again every few seconds would be harassment. */
         uint64_t now = plat_now_ms();
-        if (e->refused) {
-            if (!e->retry_at++)
-                fputs("Remote input was stopped on this desktop; restart saakvm to share again.\n", stderr);
-            return 0;
-        }
-        if (now < e->retry_at)
+        if (e->refused || now < e->retry_at)
             return 0;
         e->retry_at = now + 5000;
         forget(e);
@@ -430,7 +427,7 @@ typedef struct {
     void *portal;
     int32_t box[4], width, height;  /* compositor zones; the desktop size the server uses */
     uint32_t activation;
-    int active, stop, pointer_known;
+    int active, stop, failed, pointer_known;
     int32_t x, y;                   /* pointer in desktop pixels, while pointer_known */
     double dx, dy, sx, sy;          /* motion and smooth scroll not yet sent */
 } Taken;
@@ -497,7 +494,8 @@ static void received(Taken *t, struct ei_event *event)
             f.bind(f.event_seat(event), CAP_POINTER, CAP_KEYBOARD, CAP_SCROLL, CAP_BUTTON, (void *)NULL);
             break;
         case EI_DISCONNECT:
-            t->stop = 1;
+            fputs("Input capture portal: the compositor closed the connection\n", stderr);
+            t->stop = t->failed = 1;
             break;
         case EI_POINTER_MOTION:
             t->dx += r.dx(event);
@@ -602,7 +600,7 @@ int ei_capture(const Capture *capture)
                 if (portal_arm(t.portal))
                     portal_bounds(t.portal, t.box);  /* arming succeeds only with zones */
                 else
-                    t.stop = 1;
+                    t.stop = t.failed = 1;
             }
         }
         f.dispatch(ei);
@@ -616,5 +614,5 @@ int ei_capture(const Capture *capture)
     taken = NULL;
     f.unref(ei);
     portal_close(t.portal);
-    return 0;
+    return t.failed;
 }

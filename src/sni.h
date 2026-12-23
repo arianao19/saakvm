@@ -7,6 +7,7 @@
 
 /* Menu ids, also what sni_dispatch returns; a click on the icon itself is SNI_TOGGLE. */
 enum { SNI_SHOW = 1, SNI_RUN, SNI_QUIT, SNI_TOGGLE };
+enum { SNI_ICON = 24 };  /* the icon's side in pixels */
 
 /* Connects and registers. */
 void sni_open(void);
@@ -16,7 +17,7 @@ int sni_fd(void);
 int sni_dispatch(void);
 /* 1 while a tray shows the icon, so closing the window may only hide it. */
 int sni_shown(void);
-/* New state: running selects Start or Stop, argb is a size x size icon, status the tooltip. */
-void sni_update(int running, const uint32_t *argb, int size, const char *status);
+/* New state: running selects Start or Stop, argb is the icon, status the tooltip. */
+void sni_update(int running, const uint32_t argb[SNI_ICON * SNI_ICON], const char *status);
 
 #endif

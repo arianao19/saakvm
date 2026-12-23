@@ -1,5 +1,7 @@
 #include "wire.h"
 
+#include <string.h>
+
 static void put32(uint8_t *out, uint32_t value)
 {
     for (unsigned i = 0; i < 4; ++i)
@@ -24,6 +26,22 @@ void encode(uint8_t out[FRAME_SIZE], Event event)
     out[3] = (uint8_t)event.code;
     put32(out + 4, (uint32_t)event.x);
     put32(out + 8, (uint32_t)event.y);
+}
+
+void pack(Event *event, const uint8_t *data, size_t size)
+{
+    uint8_t bytes[8] = {0};
+    memcpy(bytes, data, size < 8 ? size : 8);
+    event->x = get32(bytes);
+    event->y = get32(bytes + 4);
+}
+
+void unpack(uint8_t *out, size_t size, Event event)
+{
+    uint8_t bytes[8];
+    put32(bytes, (uint32_t)event.x);
+    put32(bytes + 4, (uint32_t)event.y);
+    memcpy(out, bytes, size < 8 ? size : 8);
 }
 
 static int valid(Event event)
