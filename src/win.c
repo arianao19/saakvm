@@ -52,11 +52,10 @@ static struct {
     int tracking;        /* last is valid */
     HHOOK keys, pointer;
     uint64_t hooked;     /* when the hooks were last installed */
+    unsigned buttons;    /* a bit per button whose press local apps saw */
     int slow;            /* an event took long enough that Windows may have dropped the hooks */
 } cap;
 
-/* Hook points are physical pixels; without DPI awareness SetCursorPos and
- * GetSystemMetrics are scaled and every position would be off. Vista+ only. */
 /* Hook points and SendInput use physical pixels per monitor; anything less than per-monitor
  * awareness makes the screen size disagree with them when monitors differ in scale. Newest
  * API first, each looked up at run time so the same binary still starts on XP. */
@@ -241,7 +240,14 @@ static LRESULT CALLBACK mouse(int code, WPARAM message, LPARAM data)
             break;
         }
     }
-    int swallow = event.kind ? dispatch(event) : cap.active;
+    int was = cap.active, swallow = event.kind ? dispatch(event) : cap.active;
+    if (event.kind == MOVE && was && !cap.active)
+        swallow = 1;  /* back here plat_warp placed the cursor; this move would put it at the centre */
+    /* As for keys: a release goes where its press went, or a drag never ends. */
+    unsigned bit = event.kind == BUTTON_DOWN || event.kind == BUTTON_UP ? 1u << event.code : 0;
+    if (event.kind == BUTTON_UP && (cap.buttons & bit))
+        swallow = 0;
+    cap.buttons = event.kind == BUTTON_DOWN && !swallow ? cap.buttons | bit : cap.buttons & ~bit;
     return swallow ? 1 : CallNextHookEx(NULL, code, message, data);
 }
 
