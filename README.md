@@ -50,9 +50,10 @@ On OpenBSD add `CPPFLAGS=-I/usr/X11R6/include LDFLAGS=-L/usr/X11R6/lib`; on Free
 
 Run the tests with `make test`, and `make sanitize` to run them and a fuzzer under
 AddressSanitizer and UndefinedBehaviorSanitizer. On macOS also `make test-mac`; on Linux with
-libeis-dev, `make test-ei`. End-to-end tests need a desktop to drive: `tests/e2e/` runs a server and
-clients on Xvfb (one server with 200 clients in `e2e-load.sh`), and `tests/wayland/run.sh`
-runs both directions against a headless GNOME compositor.
+libeis-dev, `make test-ei`; with `./saakvm` built, `make test-gui`. End-to-end tests need a
+desktop to drive: `tests/e2e/` runs a server and clients on Xvfb (one server with 200 clients in
+`e2e-load.sh`), and `tests/wayland/run.sh` runs both directions against a headless GNOME
+compositor.
 
 ## Use
 

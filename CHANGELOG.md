@@ -22,6 +22,22 @@ the configuration file may change between minor versions; such changes are liste
   drove the input of one machine. A second `run` on one file now exits with "already running".
 - Save in a GUI overwrote settings changed from the shell while the window was open. It now
   says so and saves only when pressed again.
+- A modifier held on a client that dropped stayed held for the next client the server crossed to.
+- A session that broke in the middle of a clipboard spoiled the first clipboard of the next one.
+- SIGHUP, as when the terminal closes, ended the core without releasing held keys. It now ends
+  like SIGTERM. Closing the console window on Windows waits for the release as well.
+- X11 server: holding F8 to come back switched to the client again. The clipboard owner process
+  ignored SIGTERM.
+- macOS and Windows servers: a mouse button pressed locally before F8 stayed pressed, since its
+  release went to nobody. Key releases missed while macOS had the event tap off are made up for.
+- Linux kernel input: a keyboard or mouse plugged in while the server runs is now used, and
+  unplugging one releases the keys it held.
+- Wayland server: Ctrl-C and Stop work while the portal waits for consent, a second monitor
+  change during the first is no longer missed, and losing the compositor is reported as a failure.
+- X11 GUI: a tray that exited took the GUI with it, and the mouse wheel pressed Start.
+- Wayland GUI: closing its window from the title bar could crash. A malformed tray menu event
+  from another program on the session bus could too.
+- Start from the tray that fails now opens the window, which says why.
 
 - A client whose stream stalls inside a record, as when TCP resends a lost segment, releases
   held keys after 1 second and keeps the session for 5, as for any other silence. It used to
