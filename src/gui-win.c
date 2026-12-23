@@ -8,6 +8,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "config.h"
+
 #ifndef CORE_EXE
 #define CORE_EXE "saakvm.exe"
 #endif
@@ -16,9 +18,9 @@
 #endif
 
 /* CMDLINE is CreateProcess's limit with the NUL; the core takes at most SCREENS + 16 options. */
-enum { FIELD = 1024, OUTPUT = 4096, SCREENS = 1024, NAMELEN = 33, CMDLINE = 32767 };
+enum { FIELD = 1024, NAMELEN = 33, CMDLINE = 32767 };
 enum { MODE = 100, PEER, LISTEN, KEY, NEWKEY, TOGGLE, QUIT, SAVE, RUN, STATUS, MESSAGE, SELF, CLIENT,
-       REMOVE, GRID };
+       REMOVE, LAYOUT };
 enum { TRAY = WM_APP + 1, CORE_LINE, CORE_EXIT };
 enum { MENU_RUN = 1, MENU_SHOW, MENU_QUIT };
 
@@ -34,8 +36,8 @@ static char cmd[CMDLINE];
 typedef struct {
     char name[NAMELEN];
     int x, y, online;
-} Screen;
-static Screen placed[SCREENS], stored[SCREENS];
+} Place;
+static Place placed[SCREENS], stored[SCREENS];
 static int nplaced, nstored, chosen = -1;
 static char pointer[NAMELEN];  /* client with the pointer; pointer_home when it is on the server */
 static int pointer_home;
@@ -143,29 +145,12 @@ static void first_line(const char *src)
     set(MESSAGE, line);
 }
 
-/* The ANSI copy of %APPDATA% turns letters outside the code page into '?'; its 8.3 form is
- * plain ASCII and opens with the ANSI file functions. */
-static const char *appdata(char *buf, size_t size)
-{
-    const char *base = getenv("APPDATA");
-    if (base && strchr(base, '?')) {
-        const wchar_t *wide = _wgetenv(L"APPDATA");
-        wchar_t brief[MAX_PATH];
-        BOOL lossy = FALSE;
-        DWORD n = wide ? GetShortPathNameW(wide, brief, MAX_PATH) : 0;
-        if (n && n < MAX_PATH
-            && WideCharToMultiByte(CP_ACP, WC_NO_BEST_FIT_CHARS, brief, -1, buf, (int)size, NULL, &lossy) > 0
-            && !lossy)
-            return buf;
-    }
-    return base;
-}
-
+/* Beside the config file. */
 static void default_key(char *out)
 {
-    char short_base[MAX_PATH * 2];
-    const char *base = appdata(short_base, sizeof short_base);
-    snprintf(out, FIELD, "%s\\saakvm\\pair.key", base ? base : ".");
+    char *slash = config_path(out, FIELD) ? strrchr(out, '\\') : NULL;
+    size_t n = slash ? (size_t)(slash + 1 - out) : 0;
+    snprintf(out + n, FIELD - n, "pair.key");
 }
 
 static void select_text(int id, const char *text)
@@ -191,19 +176,12 @@ static int mode_is(const char *name)
 
 static int clamp(int v, int lo, int hi) { return v < lo ? lo : v > hi ? hi : v; }
 
-static int find(const Screen *list, int n, const char *name)
+static int find(const Place *list, int n, const char *name)
 {
     for (int i = 0; i < n; ++i)
         if (!strcmp(list[i].name, name))
             return i;
     return -1;
-}
-
-/* The core's rule, checked here so a bad click fails before Save. */
-static int name_ok(const char *s)
-{
-    size_t n = strspn(s, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-");
-    return n && n <= 32 && !s[n];
 }
 
 /* Bounding box of the server and all screens plus one empty ring, so a free neighbour always shows. */
@@ -303,11 +281,11 @@ static void click(int x, int y)
         return;
     }
     get(CLIENT, name);
-    if (!name_ok(name)) {
+    if (!config_name_ok(name)) {
         set(MESSAGE, "Type a client name first: 1-32 of A-Z a-z 0-9 . _ -");
         return;
     }
-    if (x < -1000 || x > 1000 || y < -1000 || y > 1000) {
+    if (x < -GRID || x > GRID || y < -GRID || y > GRID) {
         set(MESSAGE, "Too far: screens must stay within 1000 cells of this computer.");
         return;
     }
@@ -436,6 +414,18 @@ static int read_config(char *out)
     return run_core(argv, out, sizeof on_disk);
 }
 
+/* The layout in what `saakvm config` printed; returns the number of screens. */
+static int read_layout(Place *list, const char *text)
+{
+    int n = 0;
+    for (const char *line = text; line && n < SCREENS; line = strchr(line, '\n')) {
+        line += *line == '\n';
+        if (sscanf(line, "screen = %32s %d %d", list[n].name, &list[n].x, &list[n].y) == 3)
+            list[n++].online = 0;
+    }
+    return n;
+}
+
 static void load(void)
 {
     static char out[sizeof on_disk];
@@ -448,6 +438,7 @@ static void load(void)
         first_line(out[0] ? out : "Cannot run " CORE_EXE " next to this program.");
         return;
     }
+    nplaced = read_layout(placed, out);
     for (char *line = strtok(out, "\r\n"); line; line = strtok(NULL, "\r\n")) {
         char *eq = strstr(line, " = ");
         if (!eq)
@@ -468,11 +459,6 @@ static void load(void)
             select_text(QUIT, value);
         else if (!strcmp(line, "name"))
             set(SELF, value);
-        else if (!strcmp(line, "screen") && nplaced < SCREENS) {
-            Screen *s = &placed[nplaced];
-            s->online = 0;
-            nplaced += sscanf(value, "%32s %d %d", s->name, &s->x, &s->y) == 3;
-        }
     }
     memcpy(stored, placed, sizeof *placed * (size_t)nplaced);
     nstored = nplaced;
@@ -509,7 +495,7 @@ static const char **save_args(const char *const head[], int nhead, int all)
 
 static int save(void)
 {
-    char out[OUTPUT], mode[16], peer[FIELD], listen[FIELD], key[FIELD], toggle[16], quit[16], self[FIELD];
+    char mode[16], peer[FIELD], listen[FIELD], key[FIELD], toggle[16], quit[16], self[FIELD];
     selected(MODE, mode);
     get(PEER, peer);
     get(LISTEN, listen);
@@ -531,13 +517,16 @@ static int save(void)
     read_config(now);
     if (strcmp(now, on_disk) != 0) {
         memcpy(on_disk, now, sizeof now);
+        nstored = read_layout(stored, now);  /* so that saving again undoes those changes */
         first_line("Changed outside this window. Save again to overwrite.");
         return 0;
     }
-    int code = run_core(argv, out, sizeof out);
-    first_line(code == 0 ? "Saved." : out[0] ? out : "Cannot run " CORE_EXE " next to this program.");
+    int code = run_core(argv, now, sizeof now);  /* prints what it wrote, as `config` would */
+    first_line(code != 0 ? (now[0] ? now : "Cannot run " CORE_EXE " next to this program.")
+               : child   ? "Saved. Stop and Start to apply."
+                         : "Saved.");
     if (code == 0) {
-        read_config(on_disk);
+        memcpy(on_disk, now, sizeof now);
         memcpy(stored, placed, sizeof *placed * (size_t)nplaced);
         nstored = nplaced;
     }
@@ -546,7 +535,7 @@ static int save(void)
 
 static void new_key(void)
 {
-    char out[OUTPUT], key[FIELD], dir[FIELD];
+    char out[FIELD], key[FIELD], dir[FIELD];
     get(KEY, key);
     if (!key[0]) {
         default_key(key);
@@ -563,7 +552,7 @@ static void new_key(void)
     if (run_core(argv, out, sizeof out) == 0)
         first_line("New key written. Copy it to the peer securely.");
     else
-        first_line(out);
+        first_line(out[0] ? out : "Cannot run " CORE_EXE " next to this program.");
 }
 
 static void show_state(int running)
@@ -649,6 +638,7 @@ static void stop_core(void)
 static void reaped(void)
 {
     DWORD code = 0;
+    WaitForSingleObject(child, INFINITE);  /* its stderr closes a moment before it ends */
     GetExitCodeProcess(child, &code);
     CloseHandle(child);
     CloseHandle(child_err);
@@ -726,7 +716,7 @@ static void build(void)
     SendDlgItemMessageA(window, CLIENT, EM_LIMITTEXT, 32, 0);
     control("BUTTON", "Remove", BS_PUSHBUTTON | WS_TABSTOP, REMOVE, 306, 203, 70, 24);
     grid = CreateWindowExA(WS_EX_CLIENTEDGE, "SaakvmGrid", "", WS_CHILD | WS_VISIBLE | WS_HSCROLL | WS_VSCROLL,
-                           12, 236, 408, 150, window, (HMENU)(INT_PTR)GRID, GetModuleHandleA(NULL), NULL);
+                           12, 236, 408, 150, window, (HMENU)(INT_PTR)LAYOUT, GetModuleHandleA(NULL), NULL);
     control("STATIC", "Stopped", SS_LEFTNOWORDWRAP, STATUS, 12, 394, 408, 20);
     control("STATIC", "", 0, MESSAGE, 12, 416, 408, 34);
     control("BUTTON", "Save", BS_PUSHBUTTON | WS_TABSTOP, SAVE, 236, 454, 88, 26);
@@ -760,7 +750,15 @@ static LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp)
                 case NEWKEY: new_key(); return 0;
                 case REMOVE: remove_chosen(); return 0;
                 case SAVE: save(); return 0;
-                case RUN: case MENU_RUN: if (child) stop_core(); else start_core(); return 0;
+                case RUN: case MENU_RUN:
+                    if (child) {
+                        stop_core();
+                        return 0;
+                    }
+                    start_core();
+                    if (child)
+                        return 0;
+                    /* fall through - from the tray, the window has the message that says why */
                 case MENU_SHOW: ShowWindow(w, SW_SHOW); SetForegroundWindow(w); return 0;
                 case MENU_QUIT: DestroyWindow(w); return 0;
             }

@@ -61,6 +61,11 @@ test-ei: tests/test-ei.c src/ei.c src/ei.h src/portal.c src/portal.h src/keymap.
 	    $$(pkg-config --libs libeis-1.0) $$(test "$$(uname)" = Linux && echo -ldl)
 	./test-ei
 
+# What Save in the X11 and Wayland windows does to the config, with the core already built.
+test-gui: tests/test-gui.c $(GUI) $(GUI_H)
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-gui.c $(GUI) $(LDLIBS)
+	./test-gui
+
 # macOS: the built core against key and event fixtures.
 test-mac: saakvm
 	python3 tests/test-mac.py
@@ -111,8 +116,12 @@ evdev: src/evdev.c src/ei.c src/ei.h src/portal.c src/portal.h $(CORE) $(CORE_H)
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o saakvm src/evdev.c src/ei.c src/portal.c $(CORE) $(LDLIBS) \
 	    $$(test "$$(uname)" = Linux && echo -ldl)
 
-saakvm-gui-x11: src/gui-x11.c
-	$(CC) $(CPPFLAGS) $(CFLAGS) $(LDFLAGS) -o $@ src/gui-x11.c -lX11 $(LDLIBS)
+# The two windows share gui.c.
+GUI = src/gui.c src/config.c
+GUI_H = src/gui.h src/config.h
+
+saakvm-gui-x11: src/gui-x11.c $(GUI) $(GUI_H)
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ src/gui-x11.c $(GUI) -lX11 $(LDLIBS)
 
 # Native Wayland window: needs libwayland-client (1.20+), libxkbcommon and, for the tray
 # icon, libdbus-1.
@@ -122,8 +131,8 @@ WAYLAND_LIBS = `pkg-config --libs wayland-client xkbcommon dbus-1`
 WAYLAND_SRC = vendor/xdg-shell-protocol.c vendor/xdg-decoration-unstable-v1-protocol.c
 WAYLAND_H = vendor/xdg-shell-client-protocol.h vendor/xdg-decoration-unstable-v1-client-protocol.h
 
-saakvm-gui-wayland: src/gui-wayland.c src/sni.c src/sni.h $(WAYLAND_SRC) $(WAYLAND_H)
-	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(WAYLAND_CFLAGS) $(LDFLAGS) -o $@ src/gui-wayland.c src/sni.c $(WAYLAND_SRC) $(WAYLAND_LIBS) $(LDLIBS)
+saakvm-gui-wayland: src/gui-wayland.c src/sni.c src/sni.h $(GUI) $(GUI_H) $(WAYLAND_SRC) $(WAYLAND_H)
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(WAYLAND_CFLAGS) $(LDFLAGS) -o $@ src/gui-wayland.c src/sni.c $(GUI) $(WAYLAND_SRC) $(WAYLAND_LIBS) $(LDLIBS)
 
 # The GUI, if built, goes beside the core because it runs the core from its own directory.
 PREFIX = /usr/local
@@ -153,11 +162,11 @@ win64: src/win.c $(CORE) $(CORE_H)
 	x86_64-w64-mingw32-gcc $(INCLUDES) $(WIN_CFLAGS) -o saakvm64.exe src/win.c $(CORE) $(WIN_LIBS)
 
 # Tray and settings window; each finds its core (saakvm32.exe or saakvm64.exe) beside it.
-gui-win32: src/gui-win.c
-	i686-w64-mingw32-gcc $(WIN_CFLAGS) -mwindows -DCORE_EXE='"saakvm32.exe"' -o saakvm-gui32.exe src/gui-win.c -lshell32
+gui-win32: src/gui-win.c src/config.c src/config.h
+	i686-w64-mingw32-gcc $(WIN_CFLAGS) -mwindows -DCORE_EXE='"saakvm32.exe"' -o saakvm-gui32.exe src/gui-win.c src/config.c -lshell32
 
-gui-win64: src/gui-win.c
-	x86_64-w64-mingw32-gcc $(WIN_CFLAGS) -mwindows -DCORE_EXE='"saakvm64.exe"' -o saakvm-gui64.exe src/gui-win.c -lshell32
+gui-win64: src/gui-win.c src/config.c src/config.h
+	x86_64-w64-mingw32-gcc $(WIN_CFLAGS) -mwindows -DCORE_EXE='"saakvm64.exe"' -o saakvm-gui64.exe src/gui-win.c src/config.c -lshell32
 
 # Windows 10/11 on ARM64 (llvm-mingw): make win-arm64 gui-win-arm64 ARM64_CC=/path/to/aarch64-w64-mingw32-clang
 ARM64_CC = aarch64-w64-mingw32-clang
@@ -165,10 +174,10 @@ ARM64_CC = aarch64-w64-mingw32-clang
 win-arm64: src/win.c $(CORE) $(CORE_H)
 	$(ARM64_CC) $(INCLUDES) $(CFLAGS) -D_WIN32_WINNT=0x0A00 -o saakvm-arm64.exe src/win.c $(CORE) $(WIN_LIBS)
 
-gui-win-arm64: src/gui-win.c
-	$(ARM64_CC) $(CFLAGS) -D_WIN32_WINNT=0x0A00 -mwindows -DCORE_EXE='"saakvm-arm64.exe"' -o saakvm-gui-arm64.exe src/gui-win.c -lshell32
+gui-win-arm64: src/gui-win.c src/config.c src/config.h
+	$(ARM64_CC) $(CFLAGS) -D_WIN32_WINNT=0x0A00 -mwindows -DCORE_EXE='"saakvm-arm64.exe"' -o saakvm-gui-arm64.exe src/gui-win.c src/config.c -lshell32
 
 clean:
-	rm -f test-wire test-net test-config test-keymap test-core test-ei san-wire san-net san-config san-fuzz san-keymap san-core saakvm saakvm-gui saakvm-gui-x11 saakvm-gui-wayland \
+	rm -f test-wire test-net test-config test-keymap test-core test-ei test-gui san-wire san-net san-config san-fuzz san-keymap san-core saakvm saakvm-gui saakvm-gui-x11 saakvm-gui-wayland \
 	    saakvm32.exe saakvm64.exe saakvm-gui32.exe saakvm-gui64.exe saakvm-arm64.exe saakvm-gui-arm64.exe
 	rm -rf Saakvm.app

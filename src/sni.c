@@ -17,13 +17,12 @@
 #define WATCHER "org.kde.StatusNotifierWatcher"
 #define PROPS "org.freedesktop.DBus.Properties"
 
-enum { ICON = 64, SEPARATOR = 5 };
+enum { SEPARATOR = 5 };
 
 static DBusConnection *bus;
 static char name[64];
 static int registered, running;
-static unsigned char icon[ICON * ICON * 4];  /* ARGB32 in network byte order, as SNI wants */
-static int icon_size;
+static unsigned char icon[SNI_ICON * SNI_ICON * 4];  /* ARGB32 in network byte order, as SNI wants */
 static char tooltip[128] = "Stopped";
 static dbus_uint32_t revision = 1;
 
@@ -51,22 +50,20 @@ static void put_string(DBusMessageIter *it, const char *s)
     put_basic(it, DBUS_TYPE_STRING, &s);
 }
 
-/* a(iiay): one pixmap, or none before the first sni_update. */
+/* a(iiay): one pixmap. */
 static void put_pixmaps(DBusMessageIter *it)
 {
     DBusMessageIter array, pix, bytes;
     dbus_message_iter_open_container(it, DBUS_TYPE_ARRAY, "(iiay)", &array);
-    if (icon_size) {
-        dbus_int32_t side = icon_size;
-        const unsigned char *data = icon;
-        dbus_message_iter_open_container(&array, DBUS_TYPE_STRUCT, NULL, &pix);
-        dbus_message_iter_append_basic(&pix, DBUS_TYPE_INT32, &side);
-        dbus_message_iter_append_basic(&pix, DBUS_TYPE_INT32, &side);
-        dbus_message_iter_open_container(&pix, DBUS_TYPE_ARRAY, "y", &bytes);
-        dbus_message_iter_append_fixed_array(&bytes, DBUS_TYPE_BYTE, &data, icon_size * icon_size * 4);
-        dbus_message_iter_close_container(&pix, &bytes);
-        dbus_message_iter_close_container(&array, &pix);
-    }
+    dbus_int32_t side = SNI_ICON;
+    const unsigned char *data = icon;
+    dbus_message_iter_open_container(&array, DBUS_TYPE_STRUCT, NULL, &pix);
+    dbus_message_iter_append_basic(&pix, DBUS_TYPE_INT32, &side);
+    dbus_message_iter_append_basic(&pix, DBUS_TYPE_INT32, &side);
+    dbus_message_iter_open_container(&pix, DBUS_TYPE_ARRAY, "y", &bytes);
+    dbus_message_iter_append_fixed_array(&bytes, DBUS_TYPE_BYTE, &data, sizeof icon);
+    dbus_message_iter_close_container(&pix, &bytes);
+    dbus_message_iter_close_container(&array, &pix);
     dbus_message_iter_close_container(it, &array);
 }
 
@@ -255,13 +252,12 @@ int sni_shown(void)
     return bus && registered;
 }
 
-void sni_update(int now_running, const uint32_t *argb, int size, const char *status)
+void sni_update(int now_running, const uint32_t argb[SNI_ICON * SNI_ICON], const char *status)
 {
     if (!bus)
         return;
     running = now_running;
-    icon_size = size > ICON ? ICON : size;
-    for (int i = 0; i < icon_size * icon_size; ++i) {
+    for (int i = 0; i < SNI_ICON * SNI_ICON; ++i) {
         icon[4 * i] = (unsigned char)(argb[i] >> 24);
         icon[4 * i + 1] = (unsigned char)(argb[i] >> 16);
         icon[4 * i + 2] = (unsigned char)(argb[i] >> 8);
@@ -362,6 +358,35 @@ static void properties(DBusMessage *m, int item)
     reply(r);
 }
 
+static int is_click(dbus_int32_t id, const char *event)
+{
+    return !strcmp(event, "clicked") && id >= SNI_SHOW && id <= SNI_QUIT;
+}
+
+/* The item clicked in an EventGroup's a(isvu), 0 if none. The types come from the caller:
+ * get_basic writes as many bytes as the value has, and libdbus aborts on a container. */
+static int group_click(DBusMessage *m)
+{
+    DBusMessageIter in, list, ev;
+    if (!dbus_message_iter_init(m, &in) || dbus_message_iter_get_arg_type(&in) != DBUS_TYPE_ARRAY)
+        return 0;
+    dbus_message_iter_recurse(&in, &list);
+    for (; dbus_message_iter_get_arg_type(&list) == DBUS_TYPE_STRUCT; dbus_message_iter_next(&list)) {
+        dbus_int32_t id;
+        const char *event;
+        dbus_message_iter_recurse(&list, &ev);
+        if (dbus_message_iter_get_arg_type(&ev) != DBUS_TYPE_INT32)
+            return 0;
+        dbus_message_iter_get_basic(&ev, &id);
+        if (!dbus_message_iter_next(&ev) || dbus_message_iter_get_arg_type(&ev) != DBUS_TYPE_STRING)
+            return 0;
+        dbus_message_iter_get_basic(&ev, &event);
+        if (is_click(id, event))
+            return id;
+    }
+    return 0;
+}
+
 static int menu_call(DBusMessage *m)
 {
     DBusMessage *r = NULL;
@@ -402,30 +427,15 @@ static int menu_call(DBusMessage *m)
         dbus_message_get_args(m, NULL, DBUS_TYPE_INT32, &id, DBUS_TYPE_STRING, &event, DBUS_TYPE_INVALID);
         if (!dbus_message_get_no_reply(m))
             reply(dbus_message_new_method_return(m));
-        return event && !strcmp(event, "clicked") && id >= SNI_SHOW && id <= SNI_QUIT ? id : 0;
+        return event && is_click(id, event) ? id : 0;
     } else if (dbus_message_is_method_call(m, MENU_IFACE, "EventGroup")) {
-        /* a(isvu): act on the first click only; one menu click sends one event. */
-        DBusMessageIter in, list, ev;
-        int action = 0;
-        if (dbus_message_iter_init(m, &in) && dbus_message_iter_get_arg_type(&in) == DBUS_TYPE_ARRAY) {
-            dbus_message_iter_recurse(&in, &list);
-            if (dbus_message_iter_get_arg_type(&list) == DBUS_TYPE_STRUCT) {
-                dbus_message_iter_recurse(&list, &ev);
-                dbus_message_iter_get_basic(&ev, &id);
-                dbus_message_iter_next(&ev);
-                if (dbus_message_iter_get_arg_type(&ev) == DBUS_TYPE_STRING) {
-                    dbus_message_iter_get_basic(&ev, &event);
-                    action = !strcmp(event, "clicked") && id >= SNI_SHOW && id <= SNI_QUIT ? id : 0;
-                }
-            }
-        }
         if ((r = dbus_message_new_method_return(m))) {
             dbus_message_iter_init_append(r, &it);
             dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "i", &a);
             dbus_message_iter_close_container(&it, &a);
             reply(r);
         }
-        return action;
+        return group_click(m);
     } else if (dbus_message_is_method_call(m, MENU_IFACE, "AboutToShow")) {
         dbus_bool_t no = 0;
         if ((r = dbus_message_new_method_return(m)))

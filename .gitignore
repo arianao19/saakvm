@@ -11,6 +11,7 @@
 /test-keymap
 /test-core
 /test-ei
+/test-gui
 /san-*
 *.o
 /build/

@@ -1,9 +1,8 @@
 /* Settings and control window for Wayland, speaking the protocol directly: only
  * libwayland-client, libxkbcommon and, for the tray icon, libdbus-1, which every
  * Wayland desktop already has.
- * It draws with an embedded 8x8 font into shared-memory buffers. Like the other
- * GUIs it never parses or writes the config itself: `saakvm config [-w]` does, so
- * CLI and GUI always agree. It sleeps in poll() on the display socket, the core's
+ * It draws with an embedded 8x8 font into shared-memory buffers; gui.c holds everything
+ * but the drawing and the events. It sleeps in poll() on the display socket, the core's
  * stderr pipe and, only while a key is held, the key repeat deadline. */
 #define _POSIX_C_SOURCE 200809L
 
@@ -16,22 +15,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <wayland-client.h>
 #include <xkbcommon/xkbcommon.h>
 #include "xdg-shell-client-protocol.h"
 #include "xdg-decoration-unstable-v1-client-protocol.h"
+#include "gui.h"
 #include "sni.h"
 
 /* GLYPH: font8x8 drawn at 2x. TITLE: our own bar when the compositor will not decorate. */
 enum { WIDTH = 720, HEIGHT = 640, MIN_W = 700, MIN_H = 520, ROW = 36, FIELD_X = 200, FIELD_H = 28 };
-enum { TEXT = 300, GLYPH = 16, TITLE = 32 };
-enum { MODE, PEER, LISTEN, NAME, KEY, NEWKEY, TOGGLE, QUIT, LNAME, REMOVE, SAVE, RUN, WIDGETS };
-/* Same limits as the core's config.h; the grid starts below the last field row. */
-enum { SCREENS = 1024, NAME_LEN = 32, GRID_Y = 16 + 6 * ROW, GRID_BOTTOM = 100 };
+enum { GLYPH = 16, TITLE = 32 };
+const struct GridArea grid_area = {16, 16 + 6 * ROW, 100};  /* below the last field row */
 /* Linux input event codes; the BSDs use the same values on Wayland. */
 enum { BTN_LEFT = 0x110, BTN_RIGHT = 0x111 };
 
@@ -145,13 +141,7 @@ static const unsigned char font[95][8] = {
     {0x6e, 0x3b, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00},  /* ~ */
 };
 
-typedef struct {
-    const char *label;
-    int x, y, w, h, editable;
-    char text[TEXT];
-} Widget;
-
-static Widget widgets[WIDGETS] = {
+Widget widgets[WIDGETS] = {
     {"Mode", FIELD_X, 16, 128, FIELD_H, 0, "server"},
     {"Server/peer", FIELD_X, 16 + ROW, 480, FIELD_H, 1, ""},
     {"Listen port", FIELD_X, 16 + 2 * ROW, 96, FIELD_H, 1, "24801"},
@@ -165,22 +155,6 @@ static Widget widgets[WIDGETS] = {
     {NULL, WIDTH - 232, HEIGHT - 44, 100, 32, 0, "Save"},
     {NULL, WIDTH - 120, HEIGHT - 44, 100, 32, 0, "Start"},
 };
-
-/* on: 0 offline, 1 connected, 2 connected with the pointer (from the core's status lines). */
-typedef struct {
-    char name[NAME_LEN + 1];
-    int x, y, on;
-} Place;
-
-static char core[1024] = "saakvm", message[TEXT], status[TEXT] = "Stopped";
-static int focus = PEER, win_w = WIDTH, win_h = HEIGHT;
-static pid_t child = -1;
-static int child_err = -1;
-/* loaded: the layout last read or written, so Save knows what to remove. */
-static Place screens[SCREENS], loaded[SCREENS];
-static int nscreens, nloaded, selected = -1, server_pointer;
-static char unplaced[SCREENS][NAME_LEN + 1];
-static int nunplaced;
 
 /* Wayland state. top is the height of our own title bar: 0 when the compositor decorates. */
 static struct wl_display *display;
@@ -227,364 +201,6 @@ static Buffer buffers[2];
 static uint32_t *px;
 static int pw, ph, clip_x0, clip_y0, clip_x1, clip_y1, org_y;
 
-static int server_mode(void)
-{
-    return strcmp(widgets[MODE].text, "server") == 0;
-}
-
-static int shown(int w)
-{
-    return (w != LNAME && w != REMOVE) || server_mode();
-}
-
-static int name_ok(const char *name)
-{
-    size_t n = strlen(name);
-    return n >= 1 && n <= NAME_LEN
-        && strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") == n;
-}
-
-static int find_name(const Place *list, int count, const char *name)
-{
-    for (int i = 0; i < count; ++i)
-        if (strcmp(list[i].name, name) == 0)
-            return i;
-    return -1;
-}
-
-static int find_cell(int x, int y)
-{
-    for (int i = 0; i < nscreens; ++i)
-        if (screens[i].x == x && screens[i].y == y)
-            return i;
-    return -1;
-}
-
-static void clear_online(void)
-{
-    for (int i = 0; i < nscreens; ++i)
-        screens[i].on = 0;
-    server_pointer = 0;
-    nunplaced = 0;
-}
-
-/* Runs the core to completion; stdout+stderr land in out. Returns exit status or -1. */
-static pid_t reap(pid_t pid, int *status)
-{
-    pid_t r;
-    while ((r = waitpid(pid, status, 0)) < 0 && errno == EINTR)
-        ;
-    return r;
-}
-
-static int run_core(char *const argv[], char *out, size_t size)
-{
-    int pipefd[2];
-    if (pipe(pipefd) != 0)
-        return -1;
-    pid_t pid = fork();
-    if (pid == 0) {
-        dup2(pipefd[1], STDOUT_FILENO);
-        dup2(pipefd[1], STDERR_FILENO);
-        close(pipefd[0]);
-        close(pipefd[1]);
-        execvp(core, argv);
-        _exit(127);
-    }
-    close(pipefd[1]);
-    size_t used = 0;
-    ssize_t n;
-    while (pid > 0 && (n = read(pipefd[0], out + used, size - 1 - used)) != 0) {
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n < 0 || (used += (size_t)n) == size - 1)
-            break;
-    }
-    out[used] = '\0';
-    close(pipefd[0]);
-    int status;
-    if (pid < 0 || reap(pid, &status) != pid)
-        return -1;
-    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
-}
-
-static void first_line(char *dst, const char *src)
-{
-    size_t n = strcspn(src, "\n");
-    if (n >= TEXT)
-        n = TEXT - 1;
-    memcpy(dst, src, n);
-    dst[n] = '\0';
-}
-
-static void default_key(char *out)
-{
-    const char *base = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
-    if (base && base[0] == '/')
-        snprintf(out, TEXT, "%s/saakvm/pair.key", base);
-    else
-        snprintf(out, TEXT, "%s/.config/saakvm/pair.key", home ? home : "");
-}
-
-/* What `saakvm config` printed at the last load or save. Save compares it with the file
- * now, so it never silently overwrites a change made from the shell meanwhile. */
-static char on_disk[SCREENS * 64 + 4096];  /* room for a full layout */
-
-static int read_config(char *out)
-{
-    char *argv[] = {core, "config", NULL};
-    return run_core(argv, out, sizeof on_disk);
-}
-
-static void load(void)
-{
-    static char out[sizeof on_disk];
-    default_key(widgets[KEY].text);
-    int status = read_config(out);
-    memcpy(on_disk, out, sizeof out);
-    if (status != 0)
-        return;
-    static const struct { const char *name; int widget; } map[] = {
-        {"mode", MODE}, {"connect", PEER}, {"listen", LISTEN}, {"key", KEY},
-        {"toggle_key", TOGGLE}, {"quit_key", QUIT}, {"name", NAME},
-    };
-    nscreens = 0;
-    selected = -1;
-    for (char *line = strtok(out, "\n"); line; line = strtok(NULL, "\n")) {
-        char *eq = strstr(line, " = ");
-        if (!eq)
-            continue;
-        *eq = '\0';
-        Place *s = &screens[nscreens];
-        if (strcmp(line, "screen") == 0 && nscreens < SCREENS
-            && sscanf(eq + 3, "%32s %d %d", s->name, &s->x, &s->y) == 3) {
-            s->on = 0;
-            ++nscreens;
-        }
-        for (size_t i = 0; i < sizeof map / sizeof *map; ++i)
-            if (strcmp(line, map[i].name) == 0)
-                snprintf(widgets[map[i].widget].text, TEXT, "%s", eq + 3);
-    }
-    memcpy(loaded, screens, (size_t)nscreens * sizeof *screens);
-    nloaded = nscreens;
-}
-
-static int save(void)
-{
-    char out[4096];
-    int send = strcmp(widgets[MODE].text, "client") == 0;
-    static char *argv[16 + 4 * SCREENS], spec[SCREENS][64];
-    char *head[] = {core, "config", "-w", "-m", widgets[MODE].text, "-k", widgets[KEY].text,
-                    "-t", widgets[TOGGLE].text, "-q", widgets[QUIT].text, "-n", widgets[NAME].text,
-                    send ? "-c" : "-l", send ? widgets[PEER].text : widgets[LISTEN].text};
-    int argc = (int)(sizeof head / sizeof *head);
-    memcpy(argv, head, sizeof head);
-    /* The core places screens one at a time and refuses a taken cell, so removed and
-     * moved screens go first; the rest already sit where they stay. */
-    for (int i = 0; i < nloaded; ++i) {
-        int at = find_name(screens, nscreens, loaded[i].name);
-        if (at < 0 || screens[at].x != loaded[i].x || screens[at].y != loaded[i].y) {
-            argv[argc++] = "-s";
-            argv[argc++] = loaded[i].name;
-        }
-    }
-    for (int i = 0; i < nscreens; ++i) {
-        snprintf(spec[i], sizeof spec[i], "%.32s %d %d", screens[i].name, screens[i].x, screens[i].y);
-        argv[argc++] = "-s";
-        argv[argc++] = spec[i];
-    }
-    argv[argc] = NULL;
-    static char now[sizeof on_disk];
-    read_config(now);
-    if (strcmp(now, on_disk) != 0) {
-        memcpy(on_disk, now, sizeof now);
-        snprintf(message, sizeof message, "Changed outside this window. Save again to overwrite.");
-        return 0;
-    }
-    int status = run_core(argv, out, sizeof out);
-    if (status == 0) {
-        read_config(on_disk);
-        snprintf(message, sizeof message, "Saved.");
-        memcpy(loaded, screens, (size_t)nscreens * sizeof *screens);
-        nloaded = nscreens;
-    } else
-        first_line(message, out[0] ? out : "Cannot run saakvm next to this program.");
-    return status == 0;
-}
-
-static void new_key(void)
-{
-    char out[1024], dir[TEXT];
-    if (!widgets[KEY].text[0])
-        default_key(widgets[KEY].text);
-    /* keygen refuses to overwrite; make ~/.config/saakvm first. */
-    snprintf(dir, sizeof dir, "%s", widgets[KEY].text);
-    char *slash = strrchr(dir, '/');
-    if (slash && slash != dir) {
-        *slash = '\0';
-        char *parent = strrchr(dir, '/');
-        if (parent && parent != dir) {
-            *parent = '\0';
-            mkdir(dir, 0700);
-            *parent = '/';
-        }
-        mkdir(dir, 0700);
-    }
-    char *argv[] = {core, "keygen", widgets[KEY].text, NULL};
-    if (run_core(argv, out, sizeof out) == 0)
-        snprintf(message, sizeof message, "New key written. Copy it to the peer securely.");
-    else
-        first_line(message, out);
-}
-
-static size_t line_used;  /* bytes of the core's current status line, reset per run */
-
-static void stop_core(void)
-{
-    if (child <= 0)
-        return;
-    kill(child, SIGTERM);  /* the core releases held input before exiting */
-    /* A core stuck in DNS or connect may ignore SIGTERM for a while; never freeze the window on it. */
-    pid_t r;
-    int i = 0;
-    while (((r = waitpid(child, NULL, WNOHANG)) == 0 || (r < 0 && errno == EINTR)) && i++ < 200)
-        nanosleep(&(struct timespec){0, 10000000}, NULL);
-    if (r == 0) {
-        kill(child, SIGKILL);
-        reap(child, NULL);
-    }
-    child = -1;
-    line_used = 0;
-    if (child_err >= 0)
-        close(child_err);
-    child_err = -1;
-    snprintf(status, sizeof status, "Stopped");
-    snprintf(widgets[RUN].text, TEXT, "Start");
-    clear_online();
-}
-
-static void start_core(void)
-{
-    if (!save())
-        return;
-    int pipefd[2];
-    if (pipe(pipefd) != 0)
-        return;
-    child = fork();
-    if (child == 0) {
-        int null = open("/dev/null", O_RDWR);
-        dup2(null, STDIN_FILENO);
-        dup2(null, STDOUT_FILENO);
-        dup2(pipefd[1], STDERR_FILENO);
-        close(pipefd[0]);
-        close(pipefd[1]);
-        /* The core stops if this GUI dies, so input sharing never goes on headless. */
-        char parent[24];
-        snprintf(parent, sizeof parent, "%ld", (long)getppid());
-        setenv("SAAKVM_PARENT", parent, 1);
-        execlp(core, core, "run", (char *)NULL);
-        _exit(127);
-    }
-    close(pipefd[1]);
-    if (child < 0) {
-        close(pipefd[0]);
-        return;
-    }
-    /* Keep the pipe out of `saakvm config` children, or a stuck one would hold it open. */
-    fcntl(pipefd[0], F_SETFD, FD_CLOEXEC);
-    child_err = pipefd[0];
-    clear_online();
-    snprintf(status, sizeof status, "Running");
-    snprintf(widgets[RUN].text, TEXT, "Stop");
-}
-
-/* Server status lines mark the grid; "pointer on server" names the server, not a client. */
-static void core_line(const char *line)
-{
-    char name[64];
-    int end = 0;
-    if (sscanf(line, "pointer on %63s%n", name, &end) == 1 && end) {
-        server_pointer = strcmp(name, "server") == 0;
-        for (int i = 0; i < nscreens; ++i)
-            if (screens[i].on)
-                screens[i].on = server_pointer || strcmp(screens[i].name, name) ? 1 : 2;
-    } else if (sscanf(line, "client %63s connected%n", name, &end) == 1 && end) {
-        int i = find_name(screens, nscreens, name);
-        if (strstr(line, ", not placed")) {
-            int j = 0;
-            while (j < nunplaced && strcmp(unplaced[j], name))
-                ++j;
-            if (j == nunplaced && nunplaced < SCREENS && strlen(name) <= NAME_LEN)
-                memcpy(unplaced[nunplaced++], name, strlen(name) + 1);
-            message[0] = '\0';  /* the message line now lists it */
-        } else if (i >= 0 && !screens[i].on) {
-            screens[i].on = 1;
-        }
-    } else if (sscanf(line, "client %63s left%n", name, &end) == 1 && end) {
-        int i = find_name(screens, nscreens, name);
-        if (i >= 0)
-            screens[i].on = 0;
-        for (int j = 0; j < nunplaced; ++j)
-            if (strcmp(unplaced[j], name) == 0)
-                memmove(unplaced[j], unplaced[--nunplaced], sizeof *unplaced);
-    }
-}
-
-/* Keeps the last complete line the core printed as the status. */
-static void core_output(void)
-{
-    static char line[TEXT];
-    size_t used = line_used;
-    char buf[512];
-    ssize_t n = read(child_err, buf, sizeof buf);
-    if (n < 0 && errno == EINTR)
-        return;
-    if (n <= 0) {
-        int code = 0;
-        reap(child, &code);
-        child = -1;
-        line_used = 0;
-        close(child_err);
-        child_err = -1;
-        snprintf(widgets[RUN].text, TEXT, "Start");
-        if (code)
-            snprintf(message, sizeof message, "Stopped: %.280s", status);
-        snprintf(status, sizeof status, "Stopped");
-        clear_online();
-        return;
-    }
-    for (ssize_t i = 0; i < n; ++i) {
-        if (buf[i] == '\n') {
-            line[used] = '\0';
-            snprintf(status, sizeof status, "%s", line);
-            core_line(line);
-            used = 0;
-        } else if (used < sizeof line - 1) {
-            line[used++] = buf[i];
-        }
-    }
-    line_used = used;
-}
-
-static void cycle(int w, int step)
-{
-    if (w == MODE) {
-        static const char *const modes[] = {"server", "client"};
-        int i = strcmp(widgets[MODE].text, "server") != 0;
-        snprintf(widgets[MODE].text, TEXT, "%s", modes[(i + step + 2) % 2]);
-        if (!shown(focus))
-            focus = PEER;
-        return;
-    }
-    int max = w == QUIT ? 21 : 20;  /* 21 = none */
-    int n = strcmp(widgets[w].text, "none") == 0 ? 21 : atoi(widgets[w].text + 1);
-    n = (n - 1 + step + max) % max + 1;
-    if (n == 21)
-        snprintf(widgets[w].text, TEXT, "none");
-    else
-        snprintf(widgets[w].text, TEXT, "f%d", n);
-}
-
 /* Drawing, in logical pixels: sc device pixels each, org_y down from the surface top. */
 static void clip(int x, int y, int w, int h)
 {
@@ -629,35 +245,6 @@ static void text(int x, int y, const char *s, int len, int dot, uint32_t color)
     }
 }
 
-/* The grid covers the placed screens plus one empty ring, so a neighbour can always be
- * added; cells shrink to fit the area down to a floor, past which the grid is clipped. */
-typedef struct {
-    int minx, miny, cols, rows, cw, ch, ox, oy, aw, ah;
-} Grid;
-
-static void grid(Grid *g)
-{
-    int minx = 0, maxx = 0, miny = 0, maxy = 0;
-    for (int i = 0; i < nscreens; ++i) {
-        if (screens[i].x < minx) minx = screens[i].x;
-        if (screens[i].x > maxx) maxx = screens[i].x;
-        if (screens[i].y < miny) miny = screens[i].y;
-        if (screens[i].y > maxy) maxy = screens[i].y;
-    }
-    g->minx = minx - 1;
-    g->miny = miny - 1;
-    g->cols = maxx - minx + 3;
-    g->rows = maxy - miny + 3;
-    g->aw = win_w - 32;
-    g->ah = win_h - GRID_BOTTOM - GRID_Y;
-    g->cw = g->aw / g->cols;
-    g->ch = g->ah / g->rows;
-    g->cw = g->cw > 120 ? 120 : g->cw < 8 ? 8 : g->cw;
-    g->ch = g->ch > 60 ? 60 : g->ch < 6 ? 6 : g->ch;
-    g->ox = 16 + (g->aw - g->cols * g->cw) / 2;
-    g->oy = GRID_Y + (g->ah - g->rows * g->ch) / 2;
-}
-
 static void draw_cell(const Grid *g, int x, int y, uint32_t fill_color, uint32_t ink, const char *label)
 {
     int cx = g->ox + (x - g->minx) * g->cw, cy = g->oy + (y - g->miny) * g->ch;
@@ -671,7 +258,7 @@ static void draw_grid(void)
 {
     Grid g;
     grid(&g);
-    clip(16, GRID_Y, g.aw + 1, g.ah + 1);  /* + the closing lines */
+    clip(grid_area.margin, grid_area.top, g.aw + 1, g.ah + 1);  /* + the closing lines */
     int right = g.ox + g.cols * g.cw, bottom = g.oy + g.rows * g.ch;
     for (int c = 0; c <= g.cols; ++c)
         fill(g.ox + c * g.cw, g.oy, 1, bottom - g.oy + 1, BLACK);
@@ -725,14 +312,8 @@ static void paint(void)
         if (i == focus && w->editable)
             fill(w->x + 6 + shown_len * GLYPH, w->y + 4, 2, w->h - 8, BLACK);
     }
-    /* Connected but unplaced clients stay listed until a message takes the line. */
     char line[TEXT];
-    snprintf(line, sizeof line, "%s", message);
-    if (!message[0] && nunplaced) {
-        size_t used = (size_t)snprintf(line, sizeof line, "Not placed:");
-        for (int i = 0; i < nunplaced && used + strlen(unplaced[i]) + 2 < sizeof line; ++i)
-            used += (size_t)snprintf(line + used, sizeof line - used, " %s", unplaced[i]);
-    }
+    message_line(line);
     text(16, win_h - 92, line, (int)strlen(line), 2, BLACK);
     int room = (widgets[SAVE].x - 24) / GLYPH, len = (int)strlen(status);  /* stop short of Save */
     text(16, win_h - 36, status, len < room ? len : room, 2, BLACK);
@@ -842,131 +423,13 @@ static void redraw(void)
     dirty = 0;
 }
 
-static int hit(int x, int y)
-{
-    for (int i = 0; i < WIDGETS; ++i)
-        if (shown(i) && x >= widgets[i].x && x < widgets[i].x + widgets[i].w
-            && y >= widgets[i].y && y < widgets[i].y + widgets[i].h)
-            return i;
-    return -1;
-}
-
-static void click(int w, int button)
-{
-    message[0] = '\0';
-    if (w < 0)
-        return;
-    if (widgets[w].editable)
-        focus = w;
-    else if (w == MODE || w == TOGGLE || w == QUIT)
-        cycle(w, button == 3 ? -1 : 1);
-    else if (w == NEWKEY)
-        new_key();
-    else if (w == REMOVE) {
-        int i = selected >= 0 ? selected : find_name(screens, nscreens, widgets[LNAME].text);
-        if (i < 0) {
-            snprintf(message, sizeof message, "Click a screen in the grid first.");
-            return;
-        }
-        snprintf(message, sizeof message, "Removed %.32s. Save to apply.", screens[i].name);
-        screens[i] = screens[--nscreens];
-        selected = -1;
-    }
-    else if (w == SAVE) {
-        if (save() && child > 0) {
-            stop_core();
-            start_core();
-        }
-    } else if (w == RUN) {
-        if (child > 0)
-            stop_core();
-        else
-            start_core();
-    }
-}
-
-/* An empty cell takes the typed name (moving it if placed); a placed cell is selected. */
-static void click_grid(int x0, int y0)
-{
-    Grid g;
-    grid(&g);
-    message[0] = '\0';
-    if (x0 < 16 || y0 < GRID_Y || x0 >= 16 + g.aw || y0 >= GRID_Y + g.ah || x0 < g.ox || y0 < g.oy)
-        return;
-    int c = (x0 - g.ox) / g.cw, r = (y0 - g.oy) / g.ch;
-    if (c >= g.cols || r >= g.rows)
-        return;
-    int x = g.minx + c, y = g.miny + r, at = find_cell(x, y);
-    if (!x && !y) {
-        snprintf(message, sizeof message, "That cell is this computer.");
-        return;
-    }
-    if (x < -1000 || x > 1000 || y < -1000 || y > 1000) {
-        snprintf(message, sizeof message, "Positions run from -1000 to 1000.");
-        return;
-    }
-    if (at >= 0) {
-        selected = at;
-        snprintf(widgets[LNAME].text, TEXT, "%s", screens[at].name);
-        focus = LNAME;
-        return;
-    }
-    const char *name = widgets[LNAME].text;
-    if (!name_ok(name)) {
-        snprintf(message, sizeof message, "Client name: 1-32 of A-Z a-z 0-9 . _ -");
-        return;
-    }
-    at = find_name(screens, nscreens, name);
-    if (at < 0) {
-        if (nscreens == SCREENS) {
-            snprintf(message, sizeof message, "At most %d screens.", SCREENS);
-            return;
-        }
-        at = nscreens++;
-        memcpy(screens[at].name, name, strlen(name) + 1);
-        screens[at].on = 0;
-    }
-    screens[at].x = x;
-    screens[at].y = y;
-    selected = at;
-    snprintf(message, sizeof message, "%.32s at %d,%d. Save to apply.", name, x, y);
-}
-
-/* cp: the key's character, 0 if none or a Ctrl chord. */
-static void type(xkb_keysym_t sym, uint32_t cp, int shift)
-{
-    static const int order[] = {PEER, LISTEN, NAME, KEY, LNAME};
-    if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) {
-        int i = 0;
-        while (order[i] != focus)
-            ++i;
-        do
-            i = (i + (shift || sym == XKB_KEY_ISO_Left_Tab ? 4 : 1)) % 5;
-        while (!shown(order[i]));
-        focus = order[i];
-        return;
-    }
-    if (focus == LNAME)
-        selected = -1;  /* the field no longer names the selected cell */
-    char *t = widgets[focus].text;
-    size_t len = strlen(t);
-    if (sym == XKB_KEY_BackSpace && len)
-        t[len - 1] = '\0';
-    else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter)
-        click(SAVE, 1);
-    else if (cp >= 0x20 && cp < 0x7f && len < TEXT - 1) {
-        t[len] = (char)cp;
-        t[len + 1] = '\0';
-    }
-}
-
 static int visible = 1;
 static void close_window(void);
 
-/* The tray icon: the X11 GUI's grey or green square with a K, 24 pixels on a side. */
+/* The tray icon: the X11 GUI's grey or green square with a K. */
 static void tray_icon(void)
 {
-    enum { SIDE = 24 };
+    enum { SIDE = SNI_ICON };
     static uint32_t argb[SIDE * SIDE];
     int on = child > 0;
     for (int y = 0; y < SIDE; ++y)
@@ -980,13 +443,15 @@ static void tray_icon(void)
         for (int x = 0; x < 16; ++x)
             if (k[y / 2] >> (x / 2) & 1)
                 argb[(y + 4) * SIDE + x + 4] = on ? WHITE : BLACK;
-    sni_update(on, argb, SIDE, on ? "Running" : "Stopped");
+    sni_update(on, argb, on ? "Running" : "Stopped");
 }
 
 /* Surface coordinates; our title bar moves the window and its x closes it. */
 static void press(int x, int y, uint32_t button, uint32_t serial)
 {
     int surf_w = win_w, surf_h = win_h + top;
+    if (!visible)
+        return;  /* a click queued before the window went: its toplevel is gone */
     if (y < top) {
         if (x >= surf_w - TITLE && button == BTN_LEFT)
             close_window();
@@ -1021,7 +486,14 @@ static void key_press(xkb_keycode_t code)
     xkb_keysym_t sym = xkb_state_key_get_one_sym(kstate, code);
     int ctrl = xkb_state_mod_name_is_active(kstate, XKB_MOD_NAME_CTRL, XKB_STATE_MODS_EFFECTIVE) > 0;
     int shift = xkb_state_mod_name_is_active(kstate, XKB_MOD_NAME_SHIFT, XKB_STATE_MODS_EFFECTIVE) > 0;
-    type(sym, ctrl ? 0 : xkb_state_key_get_utf32(kstate, code), shift);
+    uint32_t cp = ctrl ? 0 : xkb_state_key_get_utf32(kstate, code);
+    int tab = sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab;
+    type(tab                                                       ? '\t'
+         : sym == XKB_KEY_BackSpace                                ? '\b'
+         : sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter        ? '\n'
+         : cp >= 0x20 && cp < 0x7f                                 ? (int)cp
+                                                                   : 0,
+         shift || sym == XKB_KEY_ISO_Left_Tab);
     dirty = 1;
 }
 
@@ -1448,13 +920,13 @@ static void st_cell(int x, int y)
 static void st_type(const char *s)
 {
     for (; *s; ++s)
-        type((xkb_keysym_t)(unsigned char)*s, (unsigned char)*s, 0);
+        type((unsigned char)*s, 0);
 }
 
 static void st_clear(void)
 {
     while (widgets[focus].text[0])
-        type(XKB_KEY_BackSpace, 0, 0);
+        type('\b', 0);
 }
 
 static void selftest(void)
@@ -1480,7 +952,7 @@ static void selftest(void)
     st_cell(-1, 0);
     st_check(find_cell(-1, 0) < 0 && strncmp(message, "Client name:", 12) == 0, "invalid name refused");
     st_clear();
-    type(XKB_KEY_Return, 0, 0);
+    type('\n', 0);
     st_check(strcmp(message, "Saved.") == 0, "Return saves");
     nscreens = 0;
     snprintf(widgets[MODE].text, TEXT, "client");
@@ -1492,11 +964,13 @@ static void selftest(void)
     st_widget(REMOVE, BTN_LEFT);
     st_widget(SAVE, BTN_LEFT);
     load();
-    st_check(nscreens == 1 && find_name(screens, nscreens, "laptop") < 0, "laptop removed after save");
+    st_check(nscreens == 1 && find_cell(1, 0) < 0, "laptop removed after save");
     core_line("client tv connected 1920x1080 at 0,-1");
     core_line("pointer on tv");
     core_line("client desk connected 800x600, not placed");
-    st_check(screens[find_cell(0, -1)].on == 2 && nunplaced == 1, "status lines mark the grid");
+    char line[TEXT];
+    message_line(line);
+    st_check(screens[find_cell(0, -1)].on == 2 && strcmp(line, "Not placed: desk") == 0, "status lines mark the grid");
     if (top) {
         press(win_w - 4, 4, BTN_LEFT, 0);
         st_check(!running, "title bar close button");
@@ -1556,6 +1030,8 @@ int main(int argc, char **argv)
     make_cursor();
     surface = wl_compositor_create_surface(compositor);
     wl_surface_add_listener(surface, &surface_listener, NULL);
+    win_w = WIDTH;  /* until the compositor asks for another size */
+    win_h = HEIGHT;
     load();
     make_window();
     sni_open();
@@ -1614,9 +1090,12 @@ int main(int argc, char **argv)
                 show_window(!visible);
             else if (action == SNI_SHOW)
                 show_window(1);
-            else if (action == SNI_RUN)
+            else if (action == SNI_RUN) {
+                int stop = child > 0;
                 click(RUN, 1);
-            else
+                if (!stop && child <= 0)
+                    show_window(1);  /* its message says why */
+            } else
                 running = 0;
             dirty = 1;
         }
