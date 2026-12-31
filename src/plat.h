@@ -18,6 +18,7 @@ void plat_inject_close(void *context);
 
 /* Capture. The backend calls event() for each local input, then tick(), and
  * also calls tick() when the delay tick() last returned (ms) has passed.
+ * A key or button without a code of ours is an event of kind 0.
  * event() returns CAPTURE_* bits; ACTIVE says input now belongs to the peer,
  * so backends that cannot drop single events (X11) grab keyboard and pointer.
  * hotkeys must reach event() even when not active. tick() returns -1 to stop.
@@ -44,7 +45,8 @@ void plat_warp(int32_t x, int32_t y);
 
 /* Clipboard as UTF-8 text with LF line ends. context is the inject context on a
  * client and NULL on the server (the capture's own connection). get returns the
- * byte count (0 = empty or not text) or -1 when unavailable or larger than size. */
+ * byte count (0 = empty, not text, or marked as secret by a password manager) or -1 when
+ * unavailable or larger than size. */
 long plat_clip_get(void *context, char *buf, size_t size);
 void plat_clip_set(void *context, const char *text, size_t size);
 

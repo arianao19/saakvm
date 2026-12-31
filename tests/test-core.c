@@ -2,6 +2,7 @@
  * only the OS layer (plat.h) replaced. The server's capture loop is the script below; the
  * client's injection and clipboard write to a log the script reads back. */
 #define _POSIX_C_SOURCE 200809L  /* as core.c, whose headers this include comes before */
+#define _XOPEN_SOURCE 700
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
@@ -14,6 +15,7 @@ static FILE *real_stderr(void)
 }
 #undef stderr
 #define stderr core_err
+#undef _POSIX_C_SOURCE  /* FreeBSD's headers set it without the L, which -Werror refuses */
 #define main saakvm_main
 #include "../src/core.c"
 #undef main
@@ -45,6 +47,7 @@ static uint64_t skew;            /* moves the clock on: timeouts without the wai
 static int fast_clock;           /* every reading of the clock is a second later */
 static uint64_t frozen;          /* nonzero: the clock stands here (plus skew) */
 static int screen_mode;          /* 0 a screen, 1 none yet, 2 too large for the protocol */
+static int32_t wide;             /* the screen's width once it has changed, or 0 */
 static int inject_fails;
 static void (*scene)(void);      /* replaces the capture loop when set */
 
@@ -146,7 +149,7 @@ void plat_inject_close(void *context)
 
 int plat_screen(int32_t *width, int32_t *height)
 {
-    *width = screen_mode == 2 ? SCREEN_MAX + 1 : is_client ? 800 : 1024;
+    *width = screen_mode == 2 ? SCREEN_MAX + 1 : wide ? wide : is_client ? 800 : 1024;
     *height = is_client ? 600 : 768;
     return screen_mode != 1;
 }
@@ -228,12 +231,13 @@ static int event(int kind, int code, int x, int y)
 }
 
 /* A backend sleeps for what tick() returns: never negative while running, never past 100 ms. */
-static void tick(void)
+static long tick(void)
 {
     if (frozen)
         server.due = 0;  /* a clock that stands still never reaches the next deadline */
     long wait = capture->tick();
     assert(wait >= 0 && wait <= 100);
+    return wait;
 }
 
 static void tick_until(int (*done)(void))
@@ -724,6 +728,134 @@ static void stuff(const Peer *p)
         assert(++sends < 100);
 }
 
+enum { WAITS, REFUSED, ADMITTED };
+
+static int from_here(void)
+{
+    int n = 0;
+    for (int i = 0; i < server.count; ++i)
+        n += server.client[i].fd >= 0 && !server.client[i].from[0];
+    return n;
+}
+
+/* One more peer from here, when n of those in the places are from elsewhere and all have been
+ * there for age ms, or 1 ms more if they are fewer. It waits BURST_MS whatever their age, then
+ * this becomes of it. It stays connected as *kept. */
+static int newcomer(int n, uint64_t age, int *kept)
+{
+    tick();  /* sees that nobody waits */
+    for (int i = 0, k = 0; i < server.count; ++i)
+        if (server.client[i].fd >= 0)
+            server.client[i].from[0] = k++ < n;
+    int here = from_here();
+    static const uint64_t step[] = {0, BURST_MS - 1, 1};
+    uint8_t byte;
+    int fd = dial(listen_port, 0), result = WAITS;
+    for (int s = 0; s < 3; ++s) {
+        assert(result == WAITS);
+        skew += step[s];
+        for (int i = 0; i < server.count; ++i)
+            server.client[i].since = plat_now_ms() - age - (n > here && !server.client[i].from[0]);
+        for (int i = 0; i < (s < 2 ? 20 : 1500) && result == WAITS; ++i) {
+            tick();
+            pause_ms(1);
+            for (int k = 0; k < server.count; ++k)
+                if (server.client[k].since == plat_now_ms())
+                    result = ADMITTED;
+            if (net_recv(fd, &byte, 1) < 0)
+                result = REFUSED;
+        }
+    }
+    assert(open_clients() == PENDING_MAX);
+    assert(n <= here || from_here() == here + 1);  /* the many gave way, not the oldest */
+    *kept = fd;
+    return result;
+}
+
+/* An address that floods gets the places nobody else wants, and only those, even if it leaves
+ * and comes back so fast that they are never old. A peer from another address gets in after the
+ * time a burst of honest clients is given. One from the same address is told to come back until
+ * the oldest has had its grace. */
+static void handshake_flood(void)
+{
+    static const struct {
+        int elsewhere;
+        uint64_t age;
+        int result;
+    } then[] = {
+        {0, 1, REFUSED},
+        {PENDING_MAX, 1, ADMITTED},
+        {PENDING_MAX / 2 + 1, 1, ADMITTED},  /* 17 against 15 and this one */
+        {PENDING_MAX / 2, 1, REFUSED},
+        {0, HANDSHAKE_GRACE_MS - 1, REFUSED},
+        {0, HANDSHAKE_GRACE_MS, ADMITTED},
+    };
+    enum { CASES = sizeof then / sizeof *then };
+    enum { QUEUED = PENDING_MAX + 8 };
+    int raw[PENDING_MAX + CASES + QUEUED], n = 0;
+    while (n < PENDING_MAX)
+        raw[n++] = dial(listen_port, 0);
+    for (int i = 0; i < 1500 && open_clients() < PENDING_MAX; ++i) {
+        tick();
+        pause_ms(1);
+    }
+    for (int i = 0; i < CASES; ++i)
+        assert(newcomer(then[i].elsewhere, then[i].age, &raw[n++]) == then[i].result);
+
+    /* All who wait have their answer at once, or a flood would fill the system's queue. */
+    tick();
+    int first = n;
+    while (n < first + QUEUED)
+        raw[n++] = dial(listen_port, 0);
+    pause_ms(50);
+    tick();
+    skew += BURST_MS;
+    for (int i = 0; i < server.count; ++i)
+        server.client[i].since = plat_now_ms() - 1;
+    tick();
+    pause_ms(50);
+    uint8_t byte;
+    for (int i = first; i < n; ++i)
+        assert(net_recv(raw[i], &byte, 1) < 0);
+    assert(open_clients() == PENDING_MAX);
+    while (n)
+        net_close(raw[--n]);
+    tick_until(no_clients);
+}
+
+/* Peers that are gone before they are accepted hold up nobody. macOS hands them out dead. */
+static void handshake_gone(void)
+{
+    for (int i = 0; i < 20; ++i)
+        reset_close(dial(listen_port, 0));
+    int fd = dial(listen_port, 0);
+    pause_ms(50);
+    assert(tick() <= BUSY_TICK_MS);
+    pause_ms(50);
+    tick();
+    assert(open_clients() == 1);
+    net_close(fd);
+    tick_until(no_clients);
+}
+
+/* A round of accepts ends with its time, however many wait: input comes first. */
+static void handshake_round(void)
+{
+    int a = dial(listen_port, 0), b = dial(listen_port, 0);
+    pause_ms(50);
+    server.due = 0;
+    fast_clock = 1;
+    tick();
+    fast_clock = 0;
+    assert(open_clients() == 1);
+    server.due = 0;
+    tick();
+    assert(open_clients() == 2);
+    net_close(a);
+    net_close(b);
+    tick_until(no_clients);
+}
+
 /* A client that never finishes its greeting, or never starts it, is let go quietly. */
 static void handshake_drops(void)
 {
@@ -795,6 +927,9 @@ static void handshake_drops(void)
     for (int i = 0; i <= PENDING_MAX; ++i)
         net_close(raw[i]);
     tick_until(no_clients);
+    handshake_flood();
+    handshake_gone();
+    handshake_round();
     crypto_wipe(&e, sizeof e);
     heard("");
 }
@@ -804,6 +939,113 @@ static void fill_text(int seed)
     for (size_t i = 0; i < CLIP_MAX; ++i)
         clipboard[i] = (char)('a' + (i * 7 + (size_t)seed) % 26);
     clipboard_size = CLIP_MAX;
+}
+
+/* Lets the 2 s between two looks at the server's own screen pass. */
+static void look(Peer *a, int32_t width)
+{
+    peer_send(a, (Event){PING, 0, 0, 0});  /* or it would be dropped as silent */
+    pause_ms(20);
+    tick();
+    wide = width;
+    skew += ALL_BEAT_MS;
+    tick();
+    assert(server.width == (width ? width : 1024));
+}
+
+static void screens_change(Peer *a)
+{
+    server.x = server.y = 384;
+    look(a, 2000);
+    heard("server is now 2000x768\n");
+    assert(event(MOVE, 0, 1000, 0) == 0 && server.active < 0);  /* over the old edge, not the new */
+    look(a, 600);
+    heard("server is now 600x768\n");
+    assert(event(MOVE, 0, 1, 0) == SWALLOW_ACTIVE && server.active == a->slot);
+    heard("pointer on a\n");
+    peer_expect(a, ABS, 0, 0, 300);
+    screen_mode = 1;  /* a screen that cannot be read just now keeps its size */
+    look(a, 600);
+    screen_mode = 0;
+
+    assert(event(MOVE, 0, 700, 0) == SWALLOW_ACTIVE && event(KEY_DOWN, 4, 0, 0) == SWALLOW_ACTIVE);
+    peer_expect(a, ABS, 0, 700, 300);
+    peer_expect(a, KEY_DOWN, 4, 0, 0);
+    for (int i = 0; i < 50; ++i)
+        peer_send(a, (Event){HELLO, 1, 400 + i % 2, 300});
+    for (int i = 0; i < 2; ++i)
+        peer_send(a, (Event){HELLO, 1, 400, 200});
+    for (int i = 0; i < 1500 && server.client[a->slot].height != 200; ++i) {
+        tick();
+        pause_ms(1);
+    }
+    heard("");
+    look(a, 600);
+    heard("client a is now 400x200\n");  /* once, however often it changed or was said again */
+    peer_send(a, (Event){HELLO, 1, 400, 200});
+    look(a, 600);
+    heard("");
+    assert(server.x == 399 && server.y == 199 && server.active == a->slot);
+    assert(event(MOVE, 0, 0, -10) == SWALLOW_ACTIVE && event(KEY_UP, 4, 0, 0) == SWALLOW_ACTIVE);
+    peer_expect(a, ABS, 0, 399, 189);
+    peer_expect(a, KEY_UP, 4, 0, 0);
+    assert(event(MOVE, 0, -400, 0) == 0 && server.active < 0);
+    heard("pointer on server\n");
+    assert(warp_x == 599);
+    peer_expect(a, RESET, 0, 0, 0);
+    peer_send(a, (Event){HELLO, 1, 800, 600});
+    look(a, 0);
+    heard("client a is now 800x600\nserver is now 1024x768\n");
+}
+
+/* Moves the clock to ms after the pointer left a, which is not silent meanwhile. */
+static void since_left(Peer *a, uint64_t ms)
+{
+    uint64_t now;
+    do {
+        peer_send(a, (Event){PING, 0, 0, 0});
+        pause_ms(20);
+        tick();
+        now = plat_now_ms();
+        uint64_t left = server.left_at + ms - now;
+        skew += left < 1000 ? left : 1000;
+    } while (plat_now_ms() - server.left_at < ms);
+}
+
+/* Sends five bytes, the head and the text at their times; taken or not. */
+static int text_at(Peer *a, const char *five, uint64_t head, uint64_t text)
+{
+    since_left(a, head);
+    peer_send(a, (Event){CLIP, 0, 5, 0});
+    pause_ms(20);
+    tick();
+    since_left(a, text);
+    peer_send(a, (Event){CLIP_DATA, 0, five[0] << 24 | five[1] << 16 | five[2] << 8 | five[3], five[4] << 24});
+    pause_ms(20);
+    tick();
+    return !memcmp(clipboard, five, 5);
+}
+
+/* Returns to a and leaves it again, for a new time to count from. */
+static void visit(Peer *a)
+{
+    assert(event(KEY_DOWN, 0x41, 0, 0) == SWALLOW_ACTIVE && event(KEY_UP, 0x41, 0, 0) == SWALLOW_ACTIVE);
+    peer_expect(a, ABS, 0, 400, 300);
+    assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW && event(KEY_UP, 0x41, 0, 0) == CAPTURE_SWALLOW);
+    peer_expect(a, RESET, 0, 0, 0);
+    heard("pointer on a\npointer on server\n");
+}
+
+/* A client the pointer has left may still send what was copied there: for 10 s, and a text begun
+ * by then for a second more per 4 KB, here 1 ms. */
+static void clips_late(Peer *a)
+{
+    assert(text_at(a, "begun", 9999, 10000) && text_at(a, "limit", 10000, 10001));
+    assert(!text_at(a, "tardy", 10001, 10001) && server.in_from == -1);
+    visit(a);
+    assert(!text_at(a, "drawn", 10000, 10002) && server.in_from == -1);
+    visit(a);
+    assert(text_at(a, "hello", 0, 0));
 }
 
 /* Server 1024x768 with "a" at 1,0 and "b" at -1,0; peers stand in for the clients. The
@@ -853,6 +1095,19 @@ static void peers_script(void)
     heard("client b connected 1280x1024 at -1,0\nclient b left (unexpected frame)\n");
     peer_dropped(b.fd);
 
+    /* A key or button without a code of ours is kept from local programs all the same. */
+    assert(event(0, 0, 0, 0) == 0);
+    assert(event(KEY_DOWN, 0x41, 0, 0) == SWALLOW_ACTIVE && event(KEY_UP, 0x41, 0, 0) == SWALLOW_ACTIVE);
+    assert(event(0, 0, 0, 0) == SWALLOW_ACTIVE);
+    peer_expect(&a2, ABS, 0, 400, 300);
+    assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW && event(KEY_UP, 0x41, 0, 0) == CAPTURE_SWALLOW);
+    peer_expect(&a2, RESET, 0, 0, 0);
+    heard("pointer on a\npointer on server\n");
+
+    /* Either screen changes size, with the pointer over there and a key held: crossings go by the
+     * new edges, the pointer stays on the screen and the key is let go as ever. */
+    screens_change(&a2);
+
     /* A client that leaves halfway through sending its clipboard. */
     assert(event(KEY_DOWN, 0x41, 0, 0) == SWALLOW_ACTIVE && event(KEY_UP, 0x41, 0, 0) == SWALLOW_ACTIVE);
     peer_expect(&a2, ABS, 0, 400, 300);
@@ -886,6 +1141,8 @@ static void peers_script(void)
     peer_expect(&a3, RESET, 0, 0, 0);
     assert(clipboard_size == 5 && !memcmp(clipboard, "hello", 5));
     heard("client a connected 800x600 at 1,0\npointer on a\npointer on server\n");
+
+    clips_late(&a3);
 
     /* A button held here keeps the pointer here. */
     assert(event(BUTTON_DOWN, 0, 0, 0) == 0 && event(MOVE, 0, 5000, 0) == 0 && server.active == -1);
@@ -1012,6 +1269,7 @@ static int run(void)
 
 static int sent_on;           /* the link's far end, where the tests write */
 static Session server_side;   /* sealing for that end */
+static int narrow;            /* the next link's kernel buffers hold little */
 
 static void open_link(void)
 {
@@ -1022,6 +1280,8 @@ static void open_link(void)
     addr_size size = sizeof address;
     int listener = (int)socket(AF_INET, SOCK_STREAM, 0);
     assert(listener >= 0 && bind(SOCK(listener), (struct sockaddr *)&address, size) == 0);
+    int small = 4096;  /* the accepted socket inherits it */
+    assert(!narrow || setsockopt(SOCK(listener), SOL_SOCKET, SO_RCVBUF, (const char *)&small, sizeof small) == 0);
     assert(listen(SOCK(listener), 1) == 0 && getsockname(SOCK(listener), (struct sockaddr *)&address, &size) == 0);
     link_fd = dial(ntohs(address.sin_port), 0);
     sent_on = (int)accept(SOCK(listener), NULL, NULL);
@@ -1042,17 +1302,22 @@ static void close_link(void)
 }
 
 static int fail_kinds;  /* event kinds whose injection fails, a bit each */
+static int then_silence;  /* the next injected event is the last: the clock runs fast after it */
 
 /* An injector: Cmd-C (HID 0x06) copies a text, as in plat_inject. */
 static int inject(void *context, Event event)
 {
     (void)context;
+    fast_clock |= then_silence;
+    then_silence = 0;
     if (fail_kinds & 1 << event.kind)
         return 0;
     if (event.kind == KEY_DOWN && event.code == 0x06) {
         memcpy(clipboard, "copied", 6);
         clipboard_size = 6;
     }
+    if (event.kind == KEY_DOWN && event.code == 0x07)
+        fill_text(5);
     return 1;
 }
 
@@ -1095,7 +1360,8 @@ static void receive_ends(void)
      * is answered. */
     open_link();
     send_event((Event){PING, 0, 0, 0});
-    fast_clock = 1;
+    send_event((Event){MOVE, 0, 1, 1});
+    then_silence = 1;
     assert(receive_stream(inject, NULL) == 1);
     fast_clock = 0;
     heard("Input session ended: timeout, peer silent.\n");
@@ -1105,10 +1371,54 @@ static void receive_ends(void)
     assert(open_record(&server_side, frame, record) && decode(&e, frame) && e.kind == PING);
     close_link();
 
+    /* So do five from the start: the server may vanish before its first PING. */
+    open_link();
+    fast_clock = 1;
+#ifndef _WIN32
+    alarm(20);  /* a client that waits without a deadline would hang here */
+#endif
+    assert(receive_stream(inject, NULL) == 1);
+#ifndef _WIN32
+    alarm(0);
+#endif
+    fast_clock = 0;
+    heard("Input session ended: timeout, peer silent.\n");
+    close_link();
+
+    /* A screen that changed size goes out as another HELLO, once, at a PING, unless it is as
+     * before or larger than the protocol can say. */
+    static const int32_t widths[] = {800, 801, SCREEN_MAX - 1, SCREEN_MAX, SCREEN_MAX + 1};
+    is_client = 1;
+    for (int i = 0; i < 5; ++i) {
+        open_link();
+        hello.length = 1;
+        hello.width = 800;
+        hello.height = 600;
+        hello.looked = 0;
+        wide = widths[i];
+        send_event((Event){PING, 0, 0, 0});
+        send_event((Event){PING, 0, 0, 0});
+        assert(shutdown(SOCK(sent_on), 1) == 0);
+        receive_stream(inject, NULL);
+        said();
+        net_close(link_fd);
+        link_fd = -1;
+        int hellos = 0;
+        while (recv(SOCK(sent_on), (char *)record, RECORD_SIZE, 0) == RECORD_SIZE) {
+            assert(open_record(&server_side, frame, record) && decode(&e, frame));
+            if (e.kind == HELLO)
+                assert(++hellos == 1 && e.code == 1 && e.x == widths[i] && e.y == 600);
+        }
+        assert(hellos == (i > 0 && i < 4));
+        net_close(sent_on);
+    }
+    is_client = 0;
+    wide = 0;
+
     /* A held key that cannot be let go in a silence ends it at once. */
     open_link();
     send_event((Event){KEY_DOWN, 4, 0, 0});
-    fast_clock = 1;
+    then_silence = 1;
     fail_kinds = 1 << KEY_UP;
     assert(receive_stream(inject, NULL) == 1);
     fast_clock = fail_kinds = 0;
@@ -1130,6 +1440,55 @@ static void receive_ends(void)
     assert(receive_stream(inject, NULL) == 1);
     heard("Input session ended: clipboard reply failed.\n");
     close_link();
+
+    /* Nor to one that takes nothing any more: given up in the end, or at once when we are to
+     * stop. */
+    for (int stopping = 0; stopping <= 1; ++stopping) {
+#ifdef _WIN32
+        if (stopping)
+            break;
+#endif
+        narrow = 1;
+        open_link();
+        narrow = 0;
+#ifdef _WIN32
+        u_long nonblocking = 0;
+        assert(ioctlsocket(SOCK(link_fd), FIONBIO, &nonblocking) == 0);
+#else
+        int sv[2];  /* full at once and for good, where TCP can take a megabyte (FreeBSD) */
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        assert(dup2(sv[0], link_fd) == link_fd && dup2(sv[1], sent_on) == sent_on);
+        close(sv[0]);
+        close(sv[1]);
+        assert(fcntl(link_fd, F_SETFL, 0) == 0);  /* a client's socket blocks */
+#endif
+        int small = 4096;
+        assert(setsockopt(SOCK(link_fd), SOL_SOCKET, SO_SNDBUF, (const char *)&small, sizeof small) == 0);
+        clipboard_size = 6;
+        send_event((Event){ABS, 0, 1, 1});
+        send_event((Event){KEY_DOWN, 0x07, 0, 0});
+        send_event((Event){RESET, 0, 0, 0});
+#ifndef _WIN32
+        struct sigaction act, old;
+        memset(&act, 0, sizeof act);
+        act.sa_handler = stop;
+        assert(sigaction(SIGALRM, &act, &old) == 0);
+        if (stopping)
+            alarm(1);
+#endif
+        time_t began = time(NULL);  /* plat_now_ms() may stand still here */
+        int broken = receive_stream(inject, NULL);
+        assert(stopping ? stopped && time(NULL) - began < 5 : broken);
+#ifndef _WIN32
+        assert(sigaction(SIGALRM, &old, NULL) == 0);
+#endif
+        stopped = 0;
+        if (stopping)
+            said();  /* the signal may come between two records too: then the session ends well */
+        else
+            heard("Input session ended: clipboard reply failed.\n");
+        close_link();
+    }
 
     /* The link breaks with the pointer here. Text copied before it comes back stays here: the
      * reply to ABS and RESET is nothing. */
@@ -1252,7 +1611,7 @@ static int config_cli(int argc, char **argv, const char *out, char *shown, size_
 
 static void config_ends(const char *dir, const char *key)
 {
-    char conf[300], out[300], want[1300], shown[1300], path[1200], file[300];
+    char conf[300], out[300], want[1300], shown[1300], path[1200], file[320];
     snprintf(conf, sizeof conf, "%s%cc.conf", dir, SEPARATOR);
     snprintf(out, sizeof out, "%s%cout", dir, SEPARATOR);
 
@@ -1295,9 +1654,11 @@ static void config_ends(const char *dir, const char *key)
 
     /* Writes that cannot happen leave nothing behind. */
     config_default(&config);
-    memset(path, 'a', 1100);
+    for (int i = 0; i < 1100; ++i)
+        path[i] = i % 2 ? '/' : 'a';
     path[1100] = '\0';
-    assert(!save_config(&config, path));  /* too long */
+    errno = 0;
+    assert(!save_config(&config, path) && errno == ENAMETOOLONG);
     snprintf(file, sizeof file, "%s%cfile", dir, SEPARATOR);
     f = fopen(file, "w");
     assert(f && fclose(f) == 0);
@@ -1309,9 +1670,40 @@ static void config_ends(const char *dir, const char *key)
     snprintf(path, sizeof path, "%s%csub", dir, SEPARATOR);
     assert(mkdir(path, 0700) == 0);
     assert(!save_config(&config, path));  /* a directory where the file goes */
-    snprintf(file, sizeof file, "%s%csub.tmp", dir, SEPARATOR);
+    snprintf(file, sizeof file, "%s%csub.%ld.tmp", dir, SEPARATOR, (long)getpid());
     assert(!fopen(file, "r"));
     rmdir(path);
+
+    /* What another writer has begun is neither removed nor taken over. */
+    snprintf(path, sizeof path, "%s.tmp", conf);
+    f = fopen(path, "w");
+    assert(f && fputs("theirs", f) >= 0 && fclose(f) == 0);
+    assert(save_config(&config, conf));
+    f = fopen(path, "r");
+    assert(f && fgets(shown, sizeof shown, f) && !strcmp(shown, "theirs") && fclose(f) == 0);
+    unlink(path);
+
+#ifndef _WIN32
+    /* A link, as dotfile managers place it, stays one: the file behind it is written. */
+    struct stat st;
+    snprintf(file, sizeof file, "%s%clink", dir, SEPARATOR);
+    assert(symlink("c.conf", file) == 0);
+    config.quit = 1;
+    assert(save_config(&config, file));
+    assert(lstat(file, &st) == 0 && S_ISLNK(st.st_mode));
+    assert(lstat(conf, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+    f = fopen(conf, "r");
+    assert(f);
+    shown[fread(shown, 1, sizeof shown - 1, f)] = '\0';
+    fclose(f);
+    assert(strstr(shown, "quit_key = f1\n"));
+    /* One that leads nowhere is no place to write to. */
+    unlink(conf);
+    assert(!save_config(&config, file) && errno == ENOENT);
+    assert(lstat(file, &st) == 0 && S_ISLNK(st.st_mode));
+    unlink(file);
+#endif
+    unlink(conf);
 }
 
 #ifndef _WIN32
@@ -1505,7 +1897,8 @@ static int flow_pump(Flow *f, uint64_t now)
 static void lossy_pump(void)
 {
     uint64_t now = plat_now_ms();
-    for (int fd; (fd = net_accept_socket(proxy_listener)) >= 0;) {
+    uint8_t from[16];
+    for (int fd; (fd = net_accept_socket(proxy_listener, from)) >= 0;) {
         Pair *p = pairs;
         while (p < pairs + PAIRS && p->live)
             ++p;
@@ -1706,8 +2099,8 @@ static void lossy_script(void)
     lossy_expect(want, 3000);
     heard("pointer on right-hand-screen\n");
 
-    /* The longest clipboard both ways through stalls, first at 128 KB/s, over 5 s: it arrives
-     * whole, and the server does not take the client for silent while it reads. */
+    /* The longest clipboard both ways through stalls at 128 KB/s, over 5 s each: it arrives
+     * whole, and neither side takes the other for silent or gone meanwhile. */
     lossy.bytes_per_ms = 128;
     lossy.stall_odds = 5000;
     assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW);
@@ -1719,7 +2112,6 @@ static void lossy_script(void)
     at_pointer(want, sizeof want);
     lossy_expect(clip_want, 20000);
     lossy_expect(want, 3000);
-    lossy.bytes_per_ms = 1000;
     assert(event(KEY_DOWN, 0x07, 0, 0) == SWALLOW_ACTIVE);
     lossy_expect("2 7 0 0", 3000);
     assert(event(KEY_UP, 0x07, 0, 0) == SWALLOW_ACTIVE);
@@ -1727,6 +2119,7 @@ static void lossy_script(void)
     assert(event(MOVE, 0, -2000, 0) == 0);
     lossy_expect("9 0 0 0", 3000);
     assert(lossy_wait(big_text_back, 20000));
+    lossy.bytes_per_ms = 1000;
     clip_line(clip_want, sizeof clip_want);
     heard("pointer on server\npointer on right-hand-screen\npointer on server\n");
 

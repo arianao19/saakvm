@@ -56,15 +56,22 @@ static Display *open_display(void)
 /* ---- desktop ---- */
 
 static Display *capturing;  /* the capture connection, for pointer and warp */
+static Display *injecting;  /* the inject connection */
 
 int plat_screen(int32_t *width, int32_t *height)
 {
-    Display *display = capturing ? capturing : XOpenDisplay(NULL);
+    Display *own = capturing ? capturing : injecting;
+    Display *display = own ? own : XOpenDisplay(NULL);
     if (!display)
         return 0;
-    *width = DisplayWidth(display, DefaultScreen(display));
-    *height = DisplayHeight(display, DefaultScreen(display));
-    if (display != capturing)
+    /* DisplayWidth() keeps the size of when the connection opened; the root window is resized. */
+    Window root;
+    int x, y;
+    unsigned w = 0, h = 0, border, depth;
+    XGetGeometry(display, DefaultRootWindow(display), &root, &x, &y, &w, &h, &border, &depth);
+    *width = (int32_t)w;
+    *height = (int32_t)h;
+    if (display != own)
         XCloseDisplay(display);
     return *width > 0 && *height > 0;
 }
@@ -90,46 +97,79 @@ void plat_warp(int32_t x, int32_t y)
 
 /* ---- clipboard ---- */
 
+/* The clipboard as target, by end: its size, 0 when the owner has no such form, more than size
+ * when it does not fit, or -1 when the owner does not answer. */
+static long convert(Display *d, Window w, const char *target, int format, void *buf, size_t size, uint64_t end)
+{
+    Atom prop = XInternAtom(d, "SAAKVM_CLIP", False);
+    XConvertSelection(d, XInternAtom(d, "CLIPBOARD", False), XInternAtom(d, target, False), prop, w, CurrentTime);
+    XFlush(d);
+    XEvent e;
+    while (!XCheckTypedWindowEvent(d, w, SelectionNotify, &e)) {
+        if (plat_now_ms() >= end)
+            return -1;
+        struct pollfd fd = {ConnectionNumber(d), POLLIN, 0};
+        poll(&fd, 1, 10);
+    }
+    if (e.xselection.property == None)
+        return 0;
+    long result = (long)size + 1;
+    Atom type;
+    int got;
+    unsigned long n, after;
+    unsigned char *data = NULL;
+    if (XGetWindowProperty(d, w, prop, 0, (long)(size / 4 + 1), True, AnyPropertyType,
+                           &type, &got, &n, &after, &data) == Success && data) {
+        n *= format == 32 ? sizeof(long) : 1;  /* Xlib's idea of 32 bits */
+        /* INCR (very large) transfers are not followed: the size cap is far below them. */
+        if (type == XInternAtom(d, "INCR", False))
+            after = 1;
+        else if (got != format)
+            n = after = 0;
+        if (!after && n <= size) {
+            memcpy(buf, data, n);
+            result = (long)n;
+        }
+        XFree(data);
+    }
+    return result;
+}
+
+/* 1 when the clipboard has KDE's mark, which password managers set on every desktop, 0 when not,
+ * -1 when the owner does not say. xclip gives its text as any target, so only a mark that is
+ * listed counts. */
+static int secret(Display *d, Window w, uint64_t end)
+{
+    static const char name[] = "x-kde-passwordManagerHint";
+    Atom list[1024], mark = XInternAtom(d, name, False);
+    char hint[6];
+    int listed = 0;
+    long n = convert(d, w, "TARGETS", 32, list, sizeof list, end);
+    for (long i = 0; n <= (long)sizeof list && i < n / (long)sizeof *list; ++i)
+        listed |= list[i] == mark;
+    if (!listed)
+        return n < 0 || n > (long)sizeof list ? -1 : 0;
+    n = convert(d, w, name, 8, hint, sizeof hint, end);
+    return n <= 0 ? -1 : n == 6 && !memcmp(hint, "secret", 6);
+}
+
 long plat_clip_get(void *context, char *buf, size_t size)
 {
     Display *d = context ? context : capturing;
     if (!d)
         return -1;
-    Atom clipboard = XInternAtom(d, "CLIPBOARD", False), utf8 = XInternAtom(d, "UTF8_STRING", False);
-    Atom prop = XInternAtom(d, "SAAKVM_CLIP", False);
-    if (XGetSelectionOwner(d, clipboard) == None)
+    Atom clipboard = XInternAtom(d, "CLIPBOARD", False);
+    Window owner = XGetSelectionOwner(d, clipboard);
+    if (owner == None)
         return 0;
     Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0);
-    XConvertSelection(d, clipboard, utf8, prop, w, CurrentTime);
-    XFlush(d);
     /* The owner answers through the server; give a slow application half a second. */
-    long result = -1;
-    XEvent e;
     uint64_t end = plat_now_ms() + 500;
-    int got = 0;
-    while (!(got = XCheckTypedWindowEvent(d, w, SelectionNotify, &e)) && plat_now_ms() < end) {
-        struct pollfd fd = {ConnectionNumber(d), POLLIN, 0};
-        poll(&fd, 1, 10);
-    }
-    if (got && e.xselection.property == None)
-        result = 0;
-    else if (got) {
-        Atom type;
-        int format;
-        unsigned long n, after;
-        unsigned char *data = NULL;
-        if (XGetWindowProperty(d, w, prop, 0, (long)(size / 4 + 1), True, AnyPropertyType,
-                               &type, &format, &n, &after, &data) == Success && data) {
-            /* INCR (very large) transfers are not followed: the size cap is far below them. */
-            if (format == 8 && !after && n <= size && type != XInternAtom(d, "INCR", False)) {
-                memcpy(buf, data, n);
-                result = (long)n;
-            }
-            XFree(data);
-        }
-    }
+    int marked = secret(d, w, end);  /* first: an owner may let go once it gave the text */
+    long n = marked ? 0 : convert(d, w, "UTF8_STRING", 8, buf, size, end);
+    Window last = XGetSelectionOwner(d, clipboard);  /* another's text may be marked */
     XDestroyWindow(d, w);
-    return result;
+    return marked < 0 || (last != owner && last != None) || n > (long)size ? -1 : n;
 }
 
 /* A requestor may vanish before the reply: BadWindow must not end the owner. */
@@ -241,10 +281,20 @@ static int watch_motion(Display *display)
 typedef struct {
     Display *display;
     Window root;
+    int width, height;  /* of the root window */
     int grabbed, centre_x, centre_y, ref_x, ref_y;
     unsigned long warp;  /* serial of the pending centre warp, 0 when none */
     uint8_t down[256];  /* by X keycode, to tell repeats from presses */
 } Grab;
+
+/* Parks the pointer in the middle, where it can move any way. */
+static void recentre(Grab *g)
+{
+    g->centre_x = g->width / 2;
+    g->centre_y = g->height / 2;
+    g->warp = NextRequest(g->display);
+    XWarpPointer(g->display, None, g->root, 0, 0, 0, 0, g->centre_x, g->centre_y);
+}
 
 static void grab(Grab *g)
 {
@@ -261,8 +311,7 @@ static void grab(Grab *g)
     int wx, wy;
     unsigned mask;
     XQueryPointer(g->display, g->root, &root, &child, &g->ref_x, &g->ref_y, &wx, &wy, &mask);
-    g->warp = NextRequest(g->display);
-    XWarpPointer(g->display, None, g->root, 0, 0, 0, 0, g->centre_x, g->centre_y);
+    recentre(g);
     g->grabbed = 1;
 }
 
@@ -316,10 +365,8 @@ static Event translate(Grab *g, XEvent *x)
             /* Recentre only once the pointer has wandered half way to the nearest edge: a warp
              * per event doubles the X traffic, and no single event moves that far. */
             int slack = (g->centre_x < g->centre_y ? g->centre_x : g->centre_y) / 2;
-            if (!g->warp && (abs(g->ref_x - g->centre_x) > slack || abs(g->ref_y - g->centre_y) > slack)) {
-                g->warp = NextRequest(g->display);
-                XWarpPointer(g->display, None, g->root, 0, 0, 0, 0, g->centre_x, g->centre_y);
-            }
+            if (!g->warp && (abs(g->ref_x - g->centre_x) > slack || abs(g->ref_y - g->centre_y) > slack))
+                recentre(g);
             return (Event){MOVE, 0, dx, dy};
         }
         default:
@@ -364,19 +411,20 @@ int plat_capture(const Capture *capture)
     if (!(g.display = open_display()))
         return 1;
     g.root = DefaultRootWindow(g.display);
-    g.centre_x = DisplayWidth(g.display, DefaultScreen(g.display)) / 2;
-    g.centre_y = DisplayHeight(g.display, DefaultScreen(g.display)) / 2;
+    XSelectInput(g.display, g.root, StructureNotifyMask);  /* before the size is read: none is missed */
+    capturing = g.display;
+    int32_t width = 0, height = 0;
+    plat_screen(&width, &height);
+    g.width = width;
+    g.height = height;
     Bool detectable;
     XkbSetDetectableAutoRepeat(g.display, True, &detectable);
     hotkeys(&g, capture, 1);
     XSync(g.display, False);
     struct pollfd fd = {ConnectionNumber(g.display), POLLIN, 0};
-    capturing = g.display;
     int32_t last_x = 0, last_y = 0;
     int resync = 0, moved = 1;
     double push_x = 0, push_y = 0;  /* raw motion since the last read: the hand still moves at an edge */
-    int32_t right = DisplayWidth(g.display, DefaultScreen(g.display)) - 1;
-    int32_t bottom = DisplayHeight(g.display, DefaultScreen(g.display)) - 1;
     int raw = capture->track_pointer ? watch_motion(g.display) : -1;
     plat_pointer(&last_x, &last_y);
     long delay = capture->tick();
@@ -397,8 +445,8 @@ int plat_capture(const Capture *capture)
             dy = py - last_y;
             /* X stops the pointer at the screen edge; the raw motion says it is still pushed. */
             if (!dx && !dy) {
-                dx = px >= right && push_x > 0 ? 1 : px <= 0 && push_x < 0 ? -1 : 0;
-                dy = py >= bottom && push_y > 0 ? 1 : py <= 0 && push_y < 0 ? -1 : 0;
+                dx = px >= g.width - 1 && push_x > 0 ? 1 : px <= 0 && push_x < 0 ? -1 : 0;
+                dy = py >= g.height - 1 && push_y > 0 ? 1 : py <= 0 && push_y < 0 ? -1 : 0;
             }
             push_x = push_y = 0;
             if (mask & (Button1Mask | Button2Mask | Button3Mask)) {
@@ -461,6 +509,11 @@ int plat_capture(const Capture *capture)
 #endif
                 continue;
             }
+            if (x.type == ConfigureNotify && x.xconfigure.window == g.root) {
+                g.width = x.xconfigure.width;
+                g.height = x.xconfigure.height;
+                continue;
+            }
             Event event = translate(&g, &x);
             if (!event.kind && x.type != KeyPress)
                 continue;
@@ -493,11 +546,12 @@ int plat_capture(const Capture *capture)
 
 void *plat_inject_open(void)
 {
-    return open_display();
+    return injecting = open_display();
 }
 
 void plat_inject_close(void *context)
 {
+    injecting = NULL;
     XCloseDisplay(context);
 }
 

@@ -377,20 +377,6 @@ static int tune_socket(int fd)
     return 1;
 }
 
-int send_all(int fd, const uint8_t *buf, size_t size)
-{
-    size_t used = 0;
-    while (used < size) {
-        ssize_t n = send(fd, buf + used, size - used, MSG_NOSIGNAL);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n <= 0)
-            return 0;
-        used += (size_t)n;
-    }
-    return 1;
-}
-
 /* Monotonic: deadlines must not move when NTP or the user sets the clock. */
 static uint64_t now_ms(void)
 {
@@ -414,13 +400,7 @@ static uint64_t now_ms(void)
 #endif
 }
 
-/* An interrupted wait or transfer is retried; Winsock never reports through errno. */
-#ifdef _WIN32
-#define INTERRUPTED 0
-#else
-#define INTERRUPTED (errno == EINTR)
-#endif
-
+/* Only a stop signal interrupts these waits; they fail so that it is seen. */
 static int send_deadline(int fd, const uint8_t *buf, size_t size, uint64_t deadline)
 {
     size_t used = 0;
@@ -433,13 +413,11 @@ static int send_deadline(int fd, const uint8_t *buf, size_t size, uint64_t deadl
         FD_ZERO(&ready);
         FD_ADD(fd, &ready);
         int n = select(fd + 1, NULL, &ready, NULL, &tv);
-        if (n < 0 && !INTERRUPTED)
+        if (n < 0)
             return 0;
-        if (n <= 0)
+        if (!n)
             continue;
         ssize_t c = send(fd, buf + used, size - used, MSG_NOSIGNAL);
-        if (c < 0 && INTERRUPTED)
-            continue;
         if (c <= 0)
             return 0;
         used += (size_t)c;
@@ -459,13 +437,11 @@ static int recv_deadline(int fd, uint8_t *buf, size_t size, uint64_t deadline)
         FD_ZERO(&ready);
         FD_ADD(fd, &ready);
         int n = select(fd + 1, &ready, NULL, NULL, &tv);
-        if (n < 0 && !INTERRUPTED)
+        if (n < 0)
             return 0;
-        if (n <= 0)
+        if (!n)
             continue;
         ssize_t c = read_socket(fd, buf + used, size - used);
-        if (c < 0 && INTERRUPTED)
-            continue;
         if (c <= 0)
             return 0;
         used += (size_t)c;
@@ -473,7 +449,15 @@ static int recv_deadline(int fd, uint8_t *buf, size_t size, uint64_t deadline)
     return 1;
 }
 
-int handshake(int fd, const uint8_t psk[KEY_SIZE], Session *s, int server)
+/* Links of 16 KB/s were seen to have no room for 8 s at a time while a long clipboard drained. */
+enum { SEND_MS = 10000 };
+
+int send_all(int fd, const uint8_t *buf, size_t size)
+{
+    return send_deadline(fd, buf, size, now_ms() + SEND_MS);
+}
+
+int handshake(int fd, const uint8_t psk[KEY_SIZE], Session *s)
 {
     memset(s, 0, sizeof *s);
     Ephemeral own;
@@ -481,52 +465,18 @@ int handshake(int fd, const uint8_t psk[KEY_SIZE], Session *s, int server)
         return 0;
 
     uint64_t deadline = now_ms() + 2000;
-    uint8_t peer_pub[32];
-    uint8_t tag_own[TAG_SIZE], tag_peer[TAG_SIZE];
-    uint8_t recv_tag[TAG_SIZE];
-    int ok = 0;
-
-    if (!server) {
-        uint8_t in[48];
-        if (!send_deadline(fd, own.pub, 32, deadline))
-            goto out;
-        if (!recv_deadline(fd, in, 48, deadline))
-            goto out;
-        memcpy(peer_pub, in, 32);
-        if (!session_derive(s, tag_own, tag_peer, psk, &own, peer_pub, 0))
-            goto out;
-        if (crypto_verify16(in + 32, tag_peer) != 0)
-            goto out;
-        if (!send_deadline(fd, tag_own, TAG_SIZE, deadline))
-            goto out;
-    } else {
-        uint8_t out[48];
-        if (!recv_deadline(fd, peer_pub, 32, deadline))
-            goto out;
-        if (!session_derive(s, tag_own, tag_peer, psk, &own, peer_pub, 1))
-            goto out;
-        memcpy(out, own.pub, 32);
-        memcpy(out + 32, tag_own, TAG_SIZE);
-        if (!send_deadline(fd, out, 48, deadline))
-            goto out;
-        if (!recv_deadline(fd, recv_tag, TAG_SIZE, deadline))
-            goto out;
-        if (crypto_verify16(recv_tag, tag_peer) != 0)
-            goto out;
-    }
-    ok = 1;
-
-out:
+    uint8_t in[48], tag_own[TAG_SIZE], tag_peer[TAG_SIZE];
+    int ok = send_deadline(fd, own.pub, 32, deadline)
+        && recv_deadline(fd, in, 48, deadline)
+        && session_derive(s, tag_own, tag_peer, psk, &own, in, 0)
+        && crypto_verify16(in + 32, tag_peer) == 0
+        && send_deadline(fd, tag_own, TAG_SIZE, deadline);
     crypto_wipe(&own, sizeof own);
-    crypto_wipe(peer_pub, sizeof peer_pub);
     crypto_wipe(tag_own, sizeof tag_own);
     crypto_wipe(tag_peer, sizeof tag_peer);
-    crypto_wipe(recv_tag, sizeof recv_tag);
-    if (!ok) {
+    if (!ok)
         crypto_wipe(s, sizeof *s);
-        return 0;
-    }
-    return 1;
+    return ok;
 }
 
 int net_listen(const char *port)
@@ -630,14 +580,28 @@ int net_nonblocking(int fd)
     return set_blocking(fd, 0);
 }
 
-int net_accept_socket(int listener)
+int net_accept_socket(int listener, uint8_t from[16])
 {
-    int fd = accept(listener, NULL, NULL);
+    struct sockaddr_storage peer;
+    socklen_t size = sizeof peer;
+    int fd = accept(listener, (struct sockaddr *)&peer, &size);
     if (fd < 0)
-        return -1;
+#ifdef _WIN32
+        return WSAGetLastError() == WSAECONNRESET ? -2 : -1;
+#else
+        return errno == ECONNABORTED ? -2 : -1;
+#endif
+    /* macOS hands out a peer that has reset the connection: no address, and no option can be set. */
     if (!tune_socket(fd) || !net_nonblocking(fd)) {
         net_close(fd);
-        return -1;
+        return -2;
+    }
+    memset(from, 0, 16);
+    if (peer.ss_family == AF_INET6)
+        memcpy(from, &((struct sockaddr_in6 *)&peer)->sin6_addr, 16);
+    else if (peer.ss_family == AF_INET) {  /* as an IPv6 socket has it: ::ffff:a.b.c.d */
+        memset(from + 10, 0xFF, 2);
+        memcpy(from + 12, &((struct sockaddr_in *)&peer)->sin_addr, 4);
     }
     return fd;
 }
@@ -697,18 +661,6 @@ int net_poll(const int *fds, int count, uint8_t *readable)
         readable[i] = (set[i].revents & (POLLIN | POLLERR | POLLHUP)) != 0;
 #endif
     return 1;
-}
-
-int net_accept(int listener, const uint8_t psk[KEY_SIZE], Session *s)
-{
-    int fd = accept(listener, NULL, NULL);
-    if (fd < 0)
-        return -1;
-    if (!tune_socket(fd) || !handshake(fd, psk, s, 1)) {
-        net_close(fd);
-        return -1;
-    }
-    return fd;
 }
 
 /* A blocking connect to a dead host waits ~75-130 s; reconnecting clients need an answer sooner. */
@@ -793,7 +745,7 @@ int net_connect(const char *host, const char *port, const uint8_t psk[KEY_SIZE],
     freeaddrinfo(addrs);
     if (fd < 0)
         return -1;
-    if (!tune_socket(fd) || !handshake(fd, psk, s, 0)) {
+    if (!tune_socket(fd) || !handshake(fd, psk, s)) {
         net_close(fd);
         return -1;
     }

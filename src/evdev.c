@@ -271,6 +271,8 @@ int plat_capture(const Capture *capture)
 
 /* ---- desktop ---- */
 
+static int32_t desktop_w, desktop_h;  /* what plat_screen last said; ABS from the server is in it */
+
 /* Kernel input cannot see the desktop: SAAKVM_SCREEN=WxH, else the first connected
  * DRM output's preferred mode (Linux sysfs). */
 int plat_screen(int32_t *width, int32_t *height)
@@ -278,8 +280,8 @@ int plat_screen(int32_t *width, int32_t *height)
     const char *given = getenv("SAAKVM_SCREEN");
     long w = 0, h = 0;
     if (given && sscanf(given, "%ldx%ld", &w, &h) == 2 && w > 0 && h > 0 && w <= 65535 && h <= 65535) {
-        *width = (int32_t)w;
-        *height = (int32_t)h;
+        desktop_w = *width = (int32_t)w;
+        desktop_h = *height = (int32_t)h;
         return 1;
     }
     DIR *dir = opendir("/sys/class/drm");
@@ -299,8 +301,8 @@ int plat_screen(int32_t *width, int32_t *height)
         fclose(file);
         if (ok && w > 0 && h > 0 && w <= 65535 && h <= 65535) {
             closedir(dir);
-            *width = (int32_t)w;
-            *height = (int32_t)h;
+            desktop_w = *width = (int32_t)w;
+            desktop_h = *height = (int32_t)h;
             return 1;
         }
     }
@@ -322,11 +324,10 @@ void plat_warp(int32_t x, int32_t y)
 
 /* ---- clipboard: Wayland has no clipboard without a surface; wl-clipboard has one ---- */
 
-long plat_clip_get(void *context, char *buf, size_t size)
+/* The clipboard as type, by end: its size, 0 when there is no such form, more than size when it
+ * does not fit, or -1 when the owner does not answer. */
+static long paste(const char *type, char *buf, size_t size, uint64_t end)
 {
-    (void)context;
-    if (!getenv("WAYLAND_DISPLAY"))
-        return -1;
     /* fork rather than popen: a hung selection owner hangs wl-paste, which must be killable. */
     int out[2];
     if (pipe(out) != 0)
@@ -337,7 +338,7 @@ long plat_clip_get(void *context, char *buf, size_t size)
         dup2(out[1], 1);
         if (null >= 0)
             dup2(null, 2);
-        execlp("wl-paste", "wl-paste", "--no-newline", "--type", "text", (char *)NULL);
+        execlp("wl-paste", "wl-paste", "--no-newline", "--type", type, (char *)NULL);
         _exit(127);
     }
     close(out[1]);
@@ -347,7 +348,6 @@ long plat_clip_get(void *context, char *buf, size_t size)
     }
     size_t n = 0;
     int more = 0, done = 0;
-    uint64_t end = plat_now_ms() + 500;
     while (!done) {
         uint64_t now = plat_now_ms();
         struct pollfd fd = {out[0], POLLIN, 0};
@@ -371,7 +371,25 @@ long plat_clip_get(void *context, char *buf, size_t size)
     int status = -1;  /* reads as failure if waitpid cannot reap */
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
         ;
-    return more || done == 2 ? -1 : WIFEXITED(status) && WEXITSTATUS(status) == 0 ? (long)n : 0;
+    if (more)
+        return (long)size + 1;
+    return done == 2 ? -1 : WIFEXITED(status) && WEXITSTATUS(status) == 0 ? (long)n : 0;
+}
+
+long plat_clip_get(void *context, char *buf, size_t size)
+{
+    (void)context;
+    if (!getenv("WAYLAND_DISPLAY"))
+        return -1;
+    uint64_t end = plat_now_ms() + 500;
+    /* KDE's mark, which password managers set on every desktop. First: an owner may let go once
+     * it gave the text. */
+    char hint[6];
+    long n = paste("x-kde-passwordManagerHint", hint, sizeof hint, end);
+    if (n < 0 || (n == 6 && !memcmp(hint, "secret", 6)))
+        return n < 0 ? -1 : 0;
+    n = paste("text", buf, size, end);
+    return n > (long)size ? -1 : n;
 }
 
 void plat_clip_set(void *context, const char *text, size_t size)
@@ -388,6 +406,7 @@ void plat_clip_set(void *context, const char *text, size_t size)
 
 typedef struct {
     int fd, abs_fd;  /* abs_fd: absolute pointer for ABS, created on first use */
+    int32_t width, height;  /* the desktop abs_fd was made for */
     void *ei;        /* libei instead of uinput: Wayland without access to /dev/uinput */
 } Uinput;
 
@@ -426,6 +445,8 @@ static int open_absolute(Uinput *u)
         return 0;
     }
     u->abs_fd = fd;
+    u->width = width;
+    u->height = height;
     return 1;
 }
 
@@ -444,7 +465,7 @@ void *plat_inject_open(void)
             ei_close(ei);
             return NULL;
         }
-        *u = (Uinput){-1, -1, ei};
+        *u = (Uinput){-1, -1, 0, 0, ei};
         return u;
     }
     if (fd < 0) {
@@ -505,6 +526,8 @@ int plat_inject(void *context, Event input)
         if (input.kind == KEY_DOWN || input.kind == KEY_UP || input.kind == KEY_REPEAT)
             if (!(input.code = (uint16_t)hid_to_evdev(input.code)))
                 return 1;
+        if (input.kind == ABS)
+            ei_desktop(u->ei, desktop_w, desktop_h);
         return ei_inject(u->ei, input);
     }
     int ok = 1;
@@ -526,6 +549,12 @@ int plat_inject(void *context, Event input)
               && (!input.y || emit_raw(u->fd, EV_REL, REL_Y, input.y));
             break;
         case ABS:
+            /* The axes of a device are fixed once it exists: another desktop size takes another. */
+            if (u->abs_fd >= 0 && (u->width != desktop_w || u->height != desktop_h)) {
+                ioctl(u->abs_fd, UI_DEV_DESTROY);
+                close(u->abs_fd);
+                u->abs_fd = -1;
+            }
             if (u->abs_fd < 0 && !open_absolute(u))
                 return 0;
             return emit_raw(u->abs_fd, EV_ABS, ABS_X, input.x) && emit_raw(u->abs_fd, EV_ABS, ABS_Y, input.y)

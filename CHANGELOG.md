@@ -39,6 +39,28 @@ the configuration file may change between minor versions; such changes are liste
   from another program on the session bus could too.
 - Start from the tray that fails now opens the window, which says why.
 
+- A monitor plugged in or removed, or another resolution, on the server or a client went unseen
+  until a restart: the pointer crossed in the middle of a grown screen and could not leave a
+  shrunken one. Both sides now look every 2 seconds. A server of 0.1.0 drops a newer client that
+  reports a new size once, and the client connects again with it.
+- The client that the pointer had left last could replace the server's clipboard at any later
+  time. It now has 10 seconds, enough for a text copied there to follow the pointer.
+- macOS server: mouse buttons beyond the third and keys that Saakvm does not know, such as some
+  function keys, worked on the Mac while the pointer was on a client. They go nowhere now.
+- Someone without the key who opened some 300 connections a second kept every new client out. A
+  flood from one address, tried up to 4000 a second, no longer keeps out clients at others.
+  On macOS, peers that hung up before they were accepted held up the rest too.
+- Saving replaced a configuration file that is a symbolic link, as dotfile managers make it, by a
+  plain file. The file behind the link is written now, and a link that leads nowhere is an error.
+- Wayland server: after a monitor change with the pointer on a client the server took it to be
+  there still, and keys held there stayed held. The pointer comes back to the server now.
+- Two programs that wrote the configuration file at once, as a GUI and the shell, could leave it
+  cut short.
+- A client whose server vanished within 2 seconds of the connection, before its first PING, never
+  noticed and never reconnected. It now gives up after 5 seconds, as at any later time.
+- A client sending a long clipboard to a server that had gone away hung until TCP gave up, and
+  ignored Ctrl-C and SIGTERM meanwhile. It now gives up after 10 seconds in which not one
+  more record could be sent, and on those signals at once.
 - A client whose stream stalls inside a record, as when TCP resends a lost segment, releases
   held keys after 1 second and keeps the session for 5, as for any other silence. It used to
   drop the session after 1 second.
@@ -52,6 +74,8 @@ the configuration file may change between minor versions; such changes are liste
 
 ### Changed
 
+- Text that a password manager marks as secret stays on its machine. Before, a copied password
+  went to every client the pointer entered.
 - On Windows 8 and later a client sees a closed server port at once, not after the 2 seconds
   Windows spends sending its SYN again after a reset. Older Windows keeps the 2 seconds.
 

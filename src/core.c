@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700  /* glibc shows realpath() only with XSI */
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
@@ -172,8 +173,10 @@ static int decide(Event event)
         sender.active = !sender.active;
         return CAPTURE_SWALLOW;
     }
-    if (!sender.active || !event.kind)
+    if (!sender.active)
         return 0;
+    if (!event.kind)
+        return CAPTURE_SWALLOW;  /* a key or button we cannot name still belongs to the peer */
     return transmit(event) ? CAPTURE_SWALLOW : CAPTURE_STOP;
 }
 
@@ -258,7 +261,7 @@ static int report(void *context, Event input)
 static uint8_t partial[RECORD_SIZE];
 static size_t partial_used;
 
-/* Before the first frame, wait for a peer without a deadline; the watchdog starts at its first byte. */
+/* Idle, as on a pipe before its first frame, waits without a deadline; the watchdog starts at the first byte. */
 static int read_frame(uint8_t out[FRAME_SIZE], int idle)
 {
     int fd = link_fd >= 0 ? link_fd : STDIN_FILENO;
@@ -337,7 +340,7 @@ static int client_clipboard(Event event, void *context)
             encode(frame, (Event){CLIP, 0, (int32_t)n, 0});
             if (!put_frame(frame))
                 return 0;
-            for (long at = 0; at < n; at += 8) {
+            for (long at = 0; at < n && !stopped; at += 8) {
                 Event part = {CLIP_DATA, 0, 0, 0};
                 pack(&part, clip.out + at, (size_t)(n - at));
                 encode(frame, part);
@@ -369,13 +372,49 @@ static int echo(Event event, uint64_t *echoed)
     return put_frame(frame);
 }
 
+/* Client: what the last HELLO said, and when the screen was last looked at. */
+static struct {
+    uint16_t length;
+    int32_t width, height;
+    uint64_t looked;
+} hello;
+
+enum { LOOK_MS = 2000 };
+
+/* Monitors come and go and resolutions change. One we cannot say keeps the size we said last. */
+static int screen_changed(void)
+{
+    int32_t width, height;
+    if (!plat_screen(&width, &height) || (width == hello.width && height == hello.height)
+        || width > SCREEN_MAX || height > SCREEN_MAX)
+        return 0;
+    hello.width = width;
+    hello.height = height;
+    return 1;
+}
+
+/* A server too old to take a second HELLO drops us, and we return with the new size. */
+static int tell_screen(void)
+{
+    uint64_t now = plat_now_ms();
+    if (now - hello.looked < LOOK_MS)
+        return 1;
+    hello.looked = now;
+    if (!screen_changed())
+        return 1;
+    uint8_t frame[FRAME_SIZE];
+    encode(frame, (Event){HELLO, hello.length, hello.width, hello.height});
+    return put_frame(frame);
+}
+
 static int receive_stream(Emit emit, void *context)
 {
     Held held;
     memset(&held, 0, sizeof held);
     uint8_t frame[FRAME_SIZE];
     Event event;
-    int status, first = 1, silent = 0;
+    /* A server that finished the handshake owes a PING within 2 s; a pipe may wait for its writer. */
+    int status, first = link_fd < 0, silent = 0;
     const char *why = "release failed";
     uint64_t echoed = plat_now_ms();
     partial_used = 0;
@@ -399,6 +438,7 @@ static int receive_stream(Emit emit, void *context)
         why = !decode(&event, frame)                                          ? "invalid frame"
               : !apply(&held, event, emit, context)                           ? "injection failed"
               : answer_pings && !echo(event, &echoed)                         ? "reply failed"
+              : answer_pings && event.kind == PING && !tell_screen()          ? "reply failed"
               : answer_pings && !client_clipboard(event, context)             ? "clipboard reply failed"
                                                                               : NULL;
         if (why) {
@@ -446,17 +486,19 @@ static int keygen(const char *path)
 
 /* ---- server: many clients placed on a grid around this screen ---- */
 
-enum { PENDING_MAX = 32, HANDSHAKE_MS = 2000, HANDSHAKE_GRACE_MS = 500, BUSY_TICK_MS = 10, IDLE_TICK_MS = 100, ALL_BEAT_MS = 2000 };
+enum { PENDING_MAX = 32, HANDSHAKE_MS = 2000, HANDSHAKE_GRACE_MS = 500, BURST_MS = 100, ACCEPT_MS = 2, BUSY_TICK_MS = 10, IDLE_TICK_MS = 100, ALL_BEAT_MS = 2000,
+       LEFT_MS = 10000 };
 enum { KEYS, TAG, GREETING, RUNNING };  /* client states */
 
 typedef struct {
     int fd, state, cell;  /* cell: index in the layout, -1 = not placed */
     Session session;
-    uint8_t tag[TAG_SIZE], in[48];
+    uint8_t tag[TAG_SIZE], in[48], from[16];  /* from: its address */
     size_t used, name_used;
     uint64_t since, seen;
     char name[NAME_BYTES + 1];
     int32_t width, height;
+    int resized;         /* since the last beat to all, which says so */
     uint64_t clip_hash;  /* text this client holds, valid when clip_has */
     int clip_has;
 } Client;
@@ -466,6 +508,7 @@ static struct {
     uint8_t psk[KEY_SIZE];
     int listener, count, active, last;  /* active/last: client index, -1 = this screen */
     int left;                           /* the client the pointer last left, -1 = none */
+    uint64_t left_at;
     unsigned local_buttons;             /* held on this screen: a drag here stays here */
     unsigned mods;                      /* HID modifiers 0xE0-0xE7 held on the keyboard */
     Client client[SCREENS];
@@ -480,6 +523,7 @@ static struct {
     uint8_t queue[(CLIP_MAX / 8 + 4096) * RECORD_SIZE];  /* a full text plus input sent while it drains */
     size_t q_head, q_tail;
     uint64_t next_all, next_active, due; /* due: earliest work; ticks before it return at once */
+    uint64_t full_since;  /* no place for a peer, and one waits; 0: none waits */
 } server;
 
 static void drop(int i, const char *why)
@@ -660,8 +704,10 @@ static void enter(int target, int32_t x, int32_t y)
             server.clip_known = 1;
         }
     }
-    if (server.active >= 0)
+    if (server.active >= 0) {
         server.left = server.active;
+        server.left_at = plat_now_ms();
+    }
     server.active = target;
     server.local_buttons = 0;  /* a release the backend missed must not pin the pointer */
     server.x = x;
@@ -780,8 +826,10 @@ static int server_decide(Event event)
     if (server.active < 0 && (event.kind == BUTTON_DOWN || event.kind == BUTTON_UP) && event.code < 3)
         server.local_buttons = event.kind == BUTTON_DOWN ? server.local_buttons | 1u << event.code
                                                          : server.local_buttons & ~(1u << event.code);
-    if (server.active < 0 || !event.kind)
+    if (server.active < 0)
         return 0;
+    if (!event.kind)
+        return CAPTURE_SWALLOW;  /* a key or button we cannot name still belongs to the peer */
     int i = server.active;
     if (send_to(i, event)) {
         int was = holding(&server.held);
@@ -799,6 +847,19 @@ static int server_event(Event event)
 {
     int verdict = server_decide(event);
     return server.active >= 0 && !(verdict & CAPTURE_STOP) ? verdict | CAPTURE_ACTIVE : verdict;
+}
+
+/* The size of client i's screen changed; the pointer, if there, stays on it. */
+static void resize(int i, Event event)
+{
+    Client *c = &server.client[i];
+    c->resized |= c->width != event.x || c->height != event.y;
+    c->width = event.x;
+    c->height = event.y;
+    if (server.active == i) {
+        server.x = clamp(server.x, 0, c->width - 1);
+        server.y = clamp(server.y, 0, c->height - 1);
+    }
 }
 
 /* A HELLO and its NAME frames identify the client and place it on the grid. */
@@ -847,6 +908,14 @@ static void greet(int i, Event event)
         fprintf(stderr, "client %s connected %ldx%ld, not placed\n", c->name, (long)c->width, (long)c->height);
 }
 
+/* Only the screen the user copied on may set the clipboard: the one the pointer is on, or just
+ * left. That one hears of it only behind a queued text, up to 7 s on a slow link, and its own
+ * text is given 4 KB/s; without an end it could overwrite what is copied here at any time. */
+static int may_copy(int i, uint32_t size, uint64_t now)
+{
+    return i == server.active || (i == server.left && now - server.left_at <= LEFT_MS + size / 4);
+}
+
 /* Returns 1 when the client still has unread records (read again soon). */
 static int client_input(int i, uint64_t now)
 {
@@ -889,14 +958,16 @@ static int client_input(int i, uint64_t now)
             }
             if (c->state == GREETING)
                 greet(i, event);
+            else if (event.kind == HELLO)
+                resize(i, event);
             else if (event.kind == CLIP) {
-                /* Only the screen the user copied on may set the clipboard: the one the
-                 * pointer is on or just left. Others are ignored, not dropped (races). */
-                if (i == server.active || i == server.left) {
+                if (may_copy(i, 0, now)) {  /* others are ignored, not dropped (races) */
                     server.in_from = i;
                     server.in_size = (uint32_t)event.x;
                     server.in_used = 0;
                 }
+            } else if (event.kind == CLIP_DATA && server.in_from == i && !may_copy(i, server.in_size, now)) {
+                server.in_from = -1;
             } else if (event.kind == CLIP_DATA && server.in_from == i) {
                 uint32_t left = server.in_size - server.in_used;
                 unpack(server.incoming + server.in_used, left, event);
@@ -916,6 +987,26 @@ static int client_input(int i, uint64_t now)
         }
     }
     return 1;
+}
+
+/* Peers that have not proven the key get few slots. When they are full, picks the one that gives
+ * way to a peer from an address, or -1: come back later. The address with the most pays, so one
+ * that floods cannot lock the others out; among equals the oldest goes, once it has had time. */
+static int make_room(const int *pending, int count, const uint8_t from[16], uint64_t now)
+{
+    int victim = -1, most = 0, own = 0;
+    for (int i = 0; i < count; ++i) {
+        const Client *c = &server.client[pending[i]];
+        int held = 0;
+        for (int k = 0; k < count; ++k)
+            held += !memcmp(server.client[pending[k]].from, c->from, sizeof c->from);
+        own += !memcmp(c->from, from, sizeof c->from);
+        if (held > most || (held == most && c->since < server.client[victim].since)) {
+            most = held;
+            victim = pending[i];
+        }
+    }
+    return most > own + 1 || (count && now - server.client[victim].since >= HANDSHAKE_GRACE_MS) ? victim : -1;
 }
 
 static long server_tick(void)
@@ -957,56 +1048,73 @@ static long server_tick(void)
     for (int k = 1; k < n; ++k)
         if (readable[k] && server.client[index[k]].fd >= 0)
             shaking |= client_input(index[k], now);
-    if (readable[0]) {
-        /* A bounded batch per tick: the rest wait in the backlog, input keeps flowing. */
-        for (int batch = 0; batch < PENDING_MAX; ++batch) {
-            /* Peers that have not proven the key get few slots. When they are full, the oldest
-             * gives way once it has had time to finish: a flood cannot lock placed clients
-             * out, and a burst of real clients does not push each other out. */
-            int i = 0, free_slot = -1, oldest = -1, pending = 0;
+    if (!readable[0]) {
+        server.full_since = 0;
+    } else {
+        /* All who wait, or a flood fills the backlog, but for a moment only: input keeps flowing. */
+        shaking = 1;
+        uint64_t began = plat_now_ms();
+        do {
+            int i = 0, free_slot = -1, pending[PENDING_MAX], count = 0;
             for (; i < SCREENS; ++i) {
                 const Client *o = &server.client[i];
                 if (o->fd < 0) {
                     if (free_slot < 0)
                         free_slot = i;
                 } else if (o->state < GREETING) {
-                    ++pending;
-                    if (oldest < 0 || o->since < server.client[oldest].since)
-                        oldest = i;
+                    pending[count++] = i;
                 }
             }
-            int full = pending >= PENDING_MAX || free_slot < 0;
-            if (full && oldest >= 0 && now - server.client[oldest].since < HANDSHAKE_GRACE_MS)
+            int full = count >= PENDING_MAX || free_slot < 0;
+            /* A burst of real clients needs a moment, not a refusal: the rest wait in the backlog.
+             * Once, until nobody waits: a flood renews the places, and must not renew this. */
+            if (full && !server.full_since)
+                server.full_since = now;
+            if (full && count && now - server.full_since < BURST_MS)
                 break;
-            int fd = net_accept_socket(server.listener);
+            uint8_t from[16];
+            int fd = net_accept_socket(server.listener, from);
+            if (fd == -1)
+                break;
             if (fd < 0)
-                break;
-            if (full && oldest >= 0) {
-                drop(oldest, "handshake evicted");
-                free_slot = oldest;
-            }
-            i = free_slot;
+                continue;
+            i = full ? make_room(pending, count, from, now) : free_slot;
             if (i < 0) {
                 net_close(fd);
-                break;
+                continue;
             }
+            if (full)
+                drop(i, "handshake evicted");
             Client *c = &server.client[i];
             memset(c, 0, sizeof *c);
             c->fd = fd;
+            memcpy(c->from, from, sizeof from);
             c->cell = -1;
             c->since = c->seen = now;
             if (i >= server.count)
                 server.count = i + 1;
-            shaking = 1;
-        }
+        } while (plat_now_ms() - began < ACCEPT_MS);
     }
     /* Liveness for every client, well inside the 5 s silence limit. Only a client holding our
      * keys needs more (below); faster beats would wake every idle client's radio for nothing. */
     if (now >= server.next_all) {
-        for (int i = 0; i < server.count; ++i)
-            if (server.client[i].fd >= 0 && server.client[i].state == RUNNING)
-                send_to(i, (Event){PING, 0, 0, 0});
+        for (int i = 0; i < server.count; ++i) {
+            Client *c = &server.client[i];
+            if (c->fd < 0 || c->state != RUNNING)
+                continue;
+            if (c->resized)  /* here, so that no client can fill the log */
+                fprintf(stderr, "client %s is now %ldx%ld\n", c->name, (long)c->width, (long)c->height);
+            c->resized = 0;
+            send_to(i, (Event){PING, 0, 0, 0});
+        }
         server.next_all = now + ALL_BEAT_MS;
+        /* Edges and crossings go by the desktop as it is now, not as it was at the start. */
+        int32_t width, height;
+        if (plat_screen(&width, &height) && (width != server.width || height != server.height)) {
+            server.width = width;
+            server.height = height;
+            fprintf(stderr, "server is now %ldx%ld\n", (long)width, (long)height);
+        }
     }
     /* The active client holding our keys hears from us often enough for its 1 s watchdog. */
     if (server.active >= 0 && holding(&server.held) && now >= server.next_active) {
@@ -1127,6 +1235,9 @@ static int run_client(const Config *config)
     fprintf(stderr, "client %s %ldx%ld connecting to %s:%s\n", name, (long)width, (long)height,
             config->host, config->port);
     answer_pings = 1;
+    hello.length = (uint16_t)strlen(name);
+    hello.width = width;
+    hello.height = height;
     int said = 0;
     /* Reconnect forever: a restarted or briefly unreachable server is routine. */
     while (!stopped) {
@@ -1140,9 +1251,11 @@ static int run_client(const Config *config)
         }
         said = 0;
         link_fd = fd;
-        size_t length = strlen(name);
+        size_t length = hello.length;
         uint8_t frame[FRAME_SIZE];
-        encode(frame, (Event){HELLO, (uint16_t)length, width, height});
+        screen_changed();
+        hello.looked = plat_now_ms();
+        encode(frame, (Event){HELLO, hello.length, hello.width, hello.height});
         int ok = put_frame(frame);
         for (size_t at = 0; ok && at < length; at += 8) {
             Event part = {NAME, (uint16_t)at, 0, 0};
@@ -1166,11 +1279,14 @@ static int run_client(const Config *config)
     return 0;
 }
 
-static int save_config(const Config *config, const char *path)
+static int replace_file(const Config *config, const char *path)
 {
     char tmp[1100], dir[1100];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp)
+    /* Ours alone: a GUI and the shell may write at once, and neither may remove the other's. */
+    if (snprintf(tmp, sizeof tmp, "%s.%ld.tmp", path, (long)getpid()) >= (int)sizeof tmp) {
+        errno = ENAMETOOLONG;
         return 0;
+    }
     /* Create the config directory and its parent (~/.config/saakvm) when missing. */
     memcpy(dir, path, strlen(path) + 1);  /* fits: tmp above is longer */
     char *slash = strrchr(dir, SEPARATOR);
@@ -1186,7 +1302,7 @@ static int save_config(const Config *config, const char *path)
         if (mkdir(dir, 0700) != 0 && errno != EEXIST)
             return 0;
     }
-    unlink(tmp);
+    unlink(tmp);  /* of a process that had our number and died */
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     FILE *file = fd < 0 ? NULL : fdopen(fd, "w");
     if (!file) {
@@ -1212,6 +1328,27 @@ static int save_config(const Config *config, const char *path)
     }
 #endif
     return 1;
+}
+
+/* A link, as dotfile managers place it, stays: the file behind it is replaced. */
+static int save_config(const Config *config, const char *path)
+{
+#ifdef _WIN32
+    return replace_file(config, path);
+#else
+    char *real = realpath(path, NULL);
+    int error = errno;
+    struct stat st;
+    if (!real && lstat(path, &st) == 0) {
+        errno = error;  /* a link that leads nowhere */
+        return 0;
+    }
+    int ok = replace_file(config, real ? real : path);
+    error = errno;
+    free(real);
+    errno = error;
+    return ok;
+#endif
 }
 
 /* One `run` per config file, so the GUI and a shell cannot both drive this machine's

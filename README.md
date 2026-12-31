@@ -126,7 +126,8 @@ docs/       manual page, protocol
 
 ## Limits
 
-- Text clipboard only (UTF-8, up to 256 KB). No file transfer.
+- Text clipboard only (UTF-8, up to 256 KB). No file transfer. Text that a password manager marks
+  as secret (see [SECURITY.md](SECURITY.md)) is not shared, so it cannot be pasted elsewhere.
 - Windows 11 was tested with `saakvm64.exe` from the 0.1.0 release and a macOS 27 peer. As a
   client: pointer crossing, typing, and clipboard from Windows to macOS, by hand. As a server:
   pointer crossing and clipboard both ways, driven by `SendInput` mouse moves instead of a
@@ -148,7 +149,8 @@ docs/       manual page, protocol
 - On a Wayland server that uses the InputCapture portal, F8 works only while the pointer is
   on a client. Push the pointer across an edge to leave the server.
 - Kernel input on Linux cannot see the desktop size. Set `SAAKVM_SCREEN=WIDTHxHEIGHT` when the
-  guess from `/sys/class/drm` is wrong.
+  guess from `/sys/class/drm` is wrong. The guess follows a monitor that is plugged in, but not
+  a change of resolution.
 
 ## License
 

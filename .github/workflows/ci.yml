@@ -14,10 +14,10 @@ jobs:
       - run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libx11-dev libxtst-dev libxext-dev libxi-dev \
-            libwayland-dev libxkbcommon-dev libdbus-1-dev libei-dev libeis-dev gcc-mingw-w64 mandoc
+            libwayland-dev libxkbcommon-dev libdbus-1-dev libei-dev libeis-dev gcc-mingw-w64 mandoc xvfb xauth
       - run: make test
       - run: make sanitize
-      - run: make test-ei
+      - run: make test-ei test-clip
       - run: make evdev x11 saakvm-gui-x11 saakvm-gui-wayland test-gui
       - run: make win32 win64 gui-win32 gui-win64
       - run: mandoc -T lint -W warning docs/saakvm.1

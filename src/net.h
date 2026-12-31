@@ -31,20 +31,19 @@ int seal(Session *s, uint8_t out[RECORD_SIZE], const uint8_t frame[FRAME_SIZE]);
 int open_record(Session *s, uint8_t frame[FRAME_SIZE], const uint8_t in[RECORD_SIZE]);
 int key_generate(const char *path);
 int key_load(uint8_t psk[KEY_SIZE], const char *path);
-int handshake(int fd, const uint8_t psk[KEY_SIZE], Session *s, int server);
+int handshake(int fd, const uint8_t psk[KEY_SIZE], Session *s);  /* the client's half; blocks */
 int net_listen(const char *port);
-int net_accept(int listener, const uint8_t psk[KEY_SIZE], Session *s);
 /* Nonblocking server side, for many peers on one thread. */
 int handshake_answer(Session *s, uint8_t tag_peer[TAG_SIZE], uint8_t reply[48],
                      const uint8_t psk[KEY_SIZE], const uint8_t peer_pub[32]);
 int net_nonblocking(int fd);
-int net_accept_socket(int listener);                  /* -1 when none */
+int net_accept_socket(int listener, uint8_t from[16]);  /* and its IPv6 address; -1: none, -2: it is gone */
 long net_recv(int fd, uint8_t *buf, size_t size);    /* bytes, 0 = would block, -1 = closed */
 int net_send_now(int fd, const uint8_t *buf, size_t size);  /* all or fail, never blocks */
 long net_send_some(int fd, const uint8_t *buf, size_t size); /* bytes, 0 = would block, -1 = error */
 int net_poll(const int *fds, int count, uint8_t *readable); /* zero timeout */
 int net_connect(const char *host, const char *port, const uint8_t psk[KEY_SIZE], Session *s);
-int send_all(int fd, const uint8_t *buf, size_t size);
+int send_all(int fd, const uint8_t *buf, size_t size);  /* fails after 10 s, or on a signal */
 void net_close(int fd);  /* sockets need closesocket() on Windows */
 
 #endif

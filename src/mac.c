@@ -93,12 +93,14 @@ void plat_warp(int32_t x, int32_t y)
 
 #define UTF8_TEXT CFSTR("public.utf8-plain-text")
 
-long plat_clip_get(void *context, char *buf, size_t size)
+static int has_flavor(PasteboardRef board, PasteboardItemID id, CFStringRef type)
 {
-    (void)context;
-    PasteboardRef board;
-    if (PasteboardCreate(kPasteboardClipboard, &board) != noErr)
-        return -1;
+    PasteboardFlavorFlags flags;
+    return PasteboardGetItemFlavorFlags(board, id, type, &flags) == noErr;
+}
+
+static long text_of(PasteboardRef board, char *buf, size_t size)
+{
     PasteboardSynchronize(board);
     ItemCount count = 0;
     PasteboardItemID id;
@@ -106,6 +108,9 @@ long plat_clip_get(void *context, char *buf, size_t size)
     long result = 0;
     if (PasteboardGetItemCount(board, &count) == noErr && count >= 1
         && PasteboardGetItemIdentifier(board, 1, &id) == noErr
+        /* nspasteboard.org: what password managers put on secrets, and on text of a moment */
+        && !has_flavor(board, id, CFSTR("org.nspasteboard.ConcealedType"))
+        && !has_flavor(board, id, CFSTR("org.nspasteboard.TransientType"))
         && PasteboardCopyItemFlavorData(board, id, UTF8_TEXT, &data) == noErr) {
         CFIndex n = CFDataGetLength(data);
         if ((size_t)n > size)
@@ -116,6 +121,16 @@ long plat_clip_get(void *context, char *buf, size_t size)
         }
         CFRelease(data);
     }
+    return result;
+}
+
+long plat_clip_get(void *context, char *buf, size_t size)
+{
+    (void)context;
+    PasteboardRef board;
+    if (PasteboardCreate(kPasteboardClipboard, &board) != noErr)
+        return -1;
+    long result = text_of(board, buf, size);
     CFRelease(board);
     return result;
 }
@@ -143,7 +158,7 @@ typedef struct {
     CFRunLoopTimerRef timer;
     const Capture *capture;
     int frozen;
-    uint8_t local[256 + 3];  /* keys, then buttons, whose press the local OS saw: it must get the release too */
+    uint8_t local[256 + 32];  /* key codes, then buttons, whose press the local OS saw: it must get the release too */
 } Tap;
 
 /* While input belongs to a peer the cursor stays put; deltas keep arriving. */
@@ -235,12 +250,22 @@ static CGEventRef on_tap(CGEventTapProxy proxy, CGEventType type, CGEventRef eve
     } else {
         rearm(tap, tap->capture->tick());
     }
-    uint8_t *local = &tap->local[keyboard ? translated.code & 0xFF : 256 + translated.code];
-    if ((translated.kind == KEY_DOWN && !caps) || translated.kind == BUTTON_DOWN)
-        *local = !(verdict & CAPTURE_SWALLOW);
-    else if ((translated.kind == KEY_UP || translated.kind == BUTTON_UP) && *local) {
-        *local = 0;
-        return event;
+    if (type == kCGEventFlagsChanged && !translated.kind)
+        return event;  /* Fn: a state of this keyboard, not a key */
+    int press = type == kCGEventFlagsChanged ? translated.kind == KEY_DOWN && !caps
+              : type == kCGEventKeyDown ? !CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat)
+              : type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown;
+    int release = type == kCGEventFlagsChanged ? translated.kind == KEY_UP
+                : type == kCGEventKeyUp || type == kCGEventLeftMouseUp || type == kCGEventRightMouseUp
+                  || type == kCGEventOtherMouseUp;
+    if (press || release) {
+        int64_t code = CGEventGetIntegerValueField(event, keyboard ? kCGKeyboardEventKeycode
+                                                                   : kCGMouseEventButtonNumber);
+        uint8_t *local = &tap->local[keyboard ? code & 0xFF : 256 + (code & 31)];
+        int seen = *local;
+        *local = press && !(verdict & CAPTURE_SWALLOW);
+        if (release && seen)
+            return event;
     }
     return verdict & CAPTURE_SWALLOW ? NULL : event;
 }
