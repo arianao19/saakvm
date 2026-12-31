@@ -961,6 +961,15 @@ static void peers_script(void)
     heard("client b connected 1280x1024 at -1,0\nclient b left (unexpected frame)\n");
     peer_dropped(b.fd);
 
+    /* A key or button without a code of ours is kept from local programs all the same. */
+    assert(event(0, 0, 0, 0) == 0);
+    assert(event(KEY_DOWN, 0x41, 0, 0) == SWALLOW_ACTIVE && event(KEY_UP, 0x41, 0, 0) == SWALLOW_ACTIVE);
+    assert(event(0, 0, 0, 0) == SWALLOW_ACTIVE);
+    peer_expect(&a2, ABS, 0, 400, 300);
+    assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW && event(KEY_UP, 0x41, 0, 0) == CAPTURE_SWALLOW);
+    peer_expect(&a2, RESET, 0, 0, 0);
+    heard("pointer on a\npointer on server\n");
+
     /* Either screen changes size, with the pointer over there and a key held: crossings go by the
      * new edges, the pointer stays on the screen and the key is let go as ever. */
     screens_change(&a2);

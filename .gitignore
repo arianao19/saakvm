@@ -12,6 +12,7 @@
 /test-core
 /test-ei
 /test-gui
+/test-mac-events
 /san-*
 *.o
 /build/

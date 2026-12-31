@@ -172,8 +172,10 @@ static int decide(Event event)
         sender.active = !sender.active;
         return CAPTURE_SWALLOW;
     }
-    if (!sender.active || !event.kind)
+    if (!sender.active)
         return 0;
+    if (!event.kind)
+        return CAPTURE_SWALLOW;  /* a key or button we cannot name still belongs to the peer */
     return transmit(event) ? CAPTURE_SWALLOW : CAPTURE_STOP;
 }
 
@@ -822,8 +824,10 @@ static int server_decide(Event event)
     if (server.active < 0 && (event.kind == BUTTON_DOWN || event.kind == BUTTON_UP) && event.code < 3)
         server.local_buttons = event.kind == BUTTON_DOWN ? server.local_buttons | 1u << event.code
                                                          : server.local_buttons & ~(1u << event.code);
-    if (server.active < 0 || !event.kind)
+    if (server.active < 0)
         return 0;
+    if (!event.kind)
+        return CAPTURE_SWALLOW;  /* a key or button we cannot name still belongs to the peer */
     int i = server.active;
     if (send_to(i, event)) {
         int was = holding(&server.held);

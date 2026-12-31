@@ -45,6 +45,8 @@ the configuration file may change between minor versions; such changes are liste
   reports a new size once, and the client connects again with it.
 - The client that the pointer had left last could replace the server's clipboard at any later
   time. It now has 10 seconds, enough for a text copied there to follow the pointer.
+- macOS server: mouse buttons beyond the third and keys that Saakvm does not know, such as some
+  function keys, worked on the Mac while the pointer was on a client. They go nowhere now.
 - A client whose server vanished within 2 seconds of the connection, before its first PING, never
   noticed and never reconnected. It now gives up after 5 seconds, as at any later time.
 - A client sending a long clipboard to a server that had gone away hung until TCP gave up, and

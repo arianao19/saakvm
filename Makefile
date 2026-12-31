@@ -66,9 +66,13 @@ test-gui: tests/test-gui.c $(GUI) $(GUI_H)
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-gui.c $(GUI) $(LDLIBS)
 	./test-gui
 
-# macOS: the built core against key and event fixtures.
-test-mac: saakvm
+# macOS: the built core against key and event fixtures, and mac.c against events never posted.
+test-mac: saakvm test-mac-events
+	./test-mac-events
 	python3 tests/test-mac.py
+
+test-mac-events: tests/test-mac.c src/mac.c src/keymap.c src/keymap.h src/plat.h src/wire.h
+	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-mac.c src/keymap.c $(MAC_FRAMEWORKS)
 
 # ---- macOS ----
 
@@ -178,6 +182,6 @@ gui-win-arm64: src/gui-win.c src/config.c src/config.h
 	$(ARM64_CC) $(CFLAGS) -D_WIN32_WINNT=0x0A00 -mwindows -DCORE_EXE='"saakvm-arm64.exe"' -o saakvm-gui-arm64.exe src/gui-win.c src/config.c -lshell32
 
 clean:
-	rm -f test-wire test-net test-config test-keymap test-core test-ei test-gui san-wire san-net san-config san-fuzz san-keymap san-core saakvm saakvm-gui saakvm-gui-x11 saakvm-gui-wayland \
+	rm -f test-wire test-net test-config test-keymap test-core test-ei test-gui test-mac-events san-wire san-net san-config san-fuzz san-keymap san-core saakvm saakvm-gui saakvm-gui-x11 saakvm-gui-wayland \
 	    saakvm32.exe saakvm64.exe saakvm-gui32.exe saakvm-gui64.exe saakvm-arm64.exe saakvm-gui-arm64.exe
 	rm -rf Saakvm.app

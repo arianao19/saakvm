@@ -18,6 +18,7 @@ void plat_inject_close(void *context);
 
 /* Capture. The backend calls event() for each local input, then tick(), and
  * also calls tick() when the delay tick() last returned (ms) has passed.
+ * A key or button without a code of ours is an event of kind 0.
  * event() returns CAPTURE_* bits; ACTIVE says input now belongs to the peer,
  * so backends that cannot drop single events (X11) grab keyboard and pointer.
  * hotkeys must reach event() even when not active. tick() returns -1 to stop.

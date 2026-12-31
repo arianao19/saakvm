@@ -143,7 +143,7 @@ typedef struct {
     CFRunLoopTimerRef timer;
     const Capture *capture;
     int frozen;
-    uint8_t local[256 + 3];  /* keys, then buttons, whose press the local OS saw: it must get the release too */
+    uint8_t local[256 + 32];  /* key codes, then buttons, whose press the local OS saw: it must get the release too */
 } Tap;
 
 /* While input belongs to a peer the cursor stays put; deltas keep arriving. */
@@ -235,12 +235,22 @@ static CGEventRef on_tap(CGEventTapProxy proxy, CGEventType type, CGEventRef eve
     } else {
         rearm(tap, tap->capture->tick());
     }
-    uint8_t *local = &tap->local[keyboard ? translated.code & 0xFF : 256 + translated.code];
-    if ((translated.kind == KEY_DOWN && !caps) || translated.kind == BUTTON_DOWN)
-        *local = !(verdict & CAPTURE_SWALLOW);
-    else if ((translated.kind == KEY_UP || translated.kind == BUTTON_UP) && *local) {
-        *local = 0;
-        return event;
+    if (type == kCGEventFlagsChanged && !translated.kind)
+        return event;  /* Fn: a state of this keyboard, not a key */
+    int press = type == kCGEventFlagsChanged ? translated.kind == KEY_DOWN && !caps
+              : type == kCGEventKeyDown ? !CGEventGetIntegerValueField(event, kCGKeyboardEventAutorepeat)
+              : type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown || type == kCGEventOtherMouseDown;
+    int release = type == kCGEventFlagsChanged ? translated.kind == KEY_UP
+                : type == kCGEventKeyUp || type == kCGEventLeftMouseUp || type == kCGEventRightMouseUp
+                  || type == kCGEventOtherMouseUp;
+    if (press || release) {
+        int64_t code = CGEventGetIntegerValueField(event, keyboard ? kCGKeyboardEventKeycode
+                                                                   : kCGMouseEventButtonNumber);
+        uint8_t *local = &tap->local[keyboard ? code & 0xFF : 256 + (code & 31)];
+        int seen = *local;
+        *local = press && !(verdict & CAPTURE_SWALLOW);
+        if (release && seen)
+            return event;
     }
     return verdict & CAPTURE_SWALLOW ? NULL : event;
 }
