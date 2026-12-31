@@ -1611,7 +1611,7 @@ static int config_cli(int argc, char **argv, const char *out, char *shown, size_
 
 static void config_ends(const char *dir, const char *key)
 {
-    char conf[300], out[300], want[1300], shown[1300], path[1200], file[300];
+    char conf[300], out[300], want[1300], shown[1300], path[1200], file[320];
     snprintf(conf, sizeof conf, "%s%cc.conf", dir, SEPARATOR);
     snprintf(out, sizeof out, "%s%cout", dir, SEPARATOR);
 
