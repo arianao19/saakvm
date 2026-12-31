@@ -41,6 +41,9 @@ the configuration file may change between minor versions; such changes are liste
 
 - A client whose server vanished within 2 seconds of the connection, before its first PING, never
   noticed and never reconnected. It now gives up after 5 seconds, as at any later time.
+- A client sending a long clipboard to a server that had gone away hung until TCP gave up, and
+  ignored Ctrl-C and SIGTERM meanwhile. It now gives up after 10 seconds in which not one
+  more record could be sent, and on those signals at once.
 - A client whose stream stalls inside a record, as when TCP resends a lost segment, releases
   held keys after 1 second and keeps the session for 5, as for any other silence. It used to
   drop the session after 1 second.

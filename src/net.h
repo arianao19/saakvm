@@ -44,7 +44,7 @@ int net_send_now(int fd, const uint8_t *buf, size_t size);  /* all or fail, neve
 long net_send_some(int fd, const uint8_t *buf, size_t size); /* bytes, 0 = would block, -1 = error */
 int net_poll(const int *fds, int count, uint8_t *readable); /* zero timeout */
 int net_connect(const char *host, const char *port, const uint8_t psk[KEY_SIZE], Session *s);
-int send_all(int fd, const uint8_t *buf, size_t size);
+int send_all(int fd, const uint8_t *buf, size_t size);  /* fails after 10 s, or on a signal */
 void net_close(int fd);  /* sockets need closesocket() on Windows */
 
 #endif

@@ -337,7 +337,7 @@ static int client_clipboard(Event event, void *context)
             encode(frame, (Event){CLIP, 0, (int32_t)n, 0});
             if (!put_frame(frame))
                 return 0;
-            for (long at = 0; at < n; at += 8) {
+            for (long at = 0; at < n && !stopped; at += 8) {
                 Event part = {CLIP_DATA, 0, 0, 0};
                 pack(&part, clip.out + at, (size_t)(n - at));
                 encode(frame, part);

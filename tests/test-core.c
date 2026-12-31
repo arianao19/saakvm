@@ -1012,6 +1012,7 @@ static int run(void)
 
 static int sent_on;           /* the link's far end, where the tests write */
 static Session server_side;   /* sealing for that end */
+static int narrow;            /* the next link's kernel buffers hold little */
 
 static void open_link(void)
 {
@@ -1022,6 +1023,8 @@ static void open_link(void)
     addr_size size = sizeof address;
     int listener = (int)socket(AF_INET, SOCK_STREAM, 0);
     assert(listener >= 0 && bind(SOCK(listener), (struct sockaddr *)&address, size) == 0);
+    int small = 4096;  /* the accepted socket inherits it */
+    assert(!narrow || setsockopt(SOCK(listener), SOL_SOCKET, SO_RCVBUF, (const char *)&small, sizeof small) == 0);
     assert(listen(SOCK(listener), 1) == 0 && getsockname(SOCK(listener), (struct sockaddr *)&address, &size) == 0);
     link_fd = dial(ntohs(address.sin_port), 0);
     sent_on = (int)accept(SOCK(listener), NULL, NULL);
@@ -1056,6 +1059,8 @@ static int inject(void *context, Event event)
         memcpy(clipboard, "copied", 6);
         clipboard_size = 6;
     }
+    if (event.kind == KEY_DOWN && event.code == 0x07)
+        fill_text(5);
     return 1;
 }
 
@@ -1148,6 +1153,55 @@ static void receive_ends(void)
     assert(receive_stream(inject, NULL) == 1);
     heard("Input session ended: clipboard reply failed.\n");
     close_link();
+
+    /* Nor to one that takes nothing any more: given up in the end, or at once when we are to
+     * stop. */
+    for (int stopping = 0; stopping <= 1; ++stopping) {
+#ifdef _WIN32
+        if (stopping)
+            break;
+#endif
+        narrow = 1;
+        open_link();
+        narrow = 0;
+#ifdef _WIN32
+        u_long nonblocking = 0;
+        assert(ioctlsocket(SOCK(link_fd), FIONBIO, &nonblocking) == 0);
+#else
+        int sv[2];  /* full at once and for good, where TCP can take a megabyte (FreeBSD) */
+        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+        assert(dup2(sv[0], link_fd) == link_fd && dup2(sv[1], sent_on) == sent_on);
+        close(sv[0]);
+        close(sv[1]);
+        assert(fcntl(link_fd, F_SETFL, 0) == 0);  /* a client's socket blocks */
+#endif
+        int small = 4096;
+        assert(setsockopt(SOCK(link_fd), SOL_SOCKET, SO_SNDBUF, (const char *)&small, sizeof small) == 0);
+        clipboard_size = 6;
+        send_event((Event){ABS, 0, 1, 1});
+        send_event((Event){KEY_DOWN, 0x07, 0, 0});
+        send_event((Event){RESET, 0, 0, 0});
+#ifndef _WIN32
+        struct sigaction act, old;
+        memset(&act, 0, sizeof act);
+        act.sa_handler = stop;
+        assert(sigaction(SIGALRM, &act, &old) == 0);
+        if (stopping)
+            alarm(1);
+#endif
+        time_t began = time(NULL);  /* plat_now_ms() may stand still here */
+        int broken = receive_stream(inject, NULL);
+        assert(stopping ? stopped && time(NULL) - began < 5 : broken);
+#ifndef _WIN32
+        assert(sigaction(SIGALRM, &old, NULL) == 0);
+#endif
+        stopped = 0;
+        if (stopping)
+            said();  /* the signal may come between two records too: then the session ends well */
+        else
+            heard("Input session ended: clipboard reply failed.\n");
+        close_link();
+    }
 
     /* The link breaks with the pointer here. Text copied before it comes back stays here: the
      * reply to ABS and RESET is nothing. */
@@ -1724,8 +1778,8 @@ static void lossy_script(void)
     lossy_expect(want, 3000);
     heard("pointer on right-hand-screen\n");
 
-    /* The longest clipboard both ways through stalls, first at 128 KB/s, over 5 s: it arrives
-     * whole, and the server does not take the client for silent while it reads. */
+    /* The longest clipboard both ways through stalls at 128 KB/s, over 5 s each: it arrives
+     * whole, and neither side takes the other for silent or gone meanwhile. */
     lossy.bytes_per_ms = 128;
     lossy.stall_odds = 5000;
     assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW);
@@ -1737,7 +1791,6 @@ static void lossy_script(void)
     at_pointer(want, sizeof want);
     lossy_expect(clip_want, 20000);
     lossy_expect(want, 3000);
-    lossy.bytes_per_ms = 1000;
     assert(event(KEY_DOWN, 0x07, 0, 0) == SWALLOW_ACTIVE);
     lossy_expect("2 7 0 0", 3000);
     assert(event(KEY_UP, 0x07, 0, 0) == SWALLOW_ACTIVE);
@@ -1745,6 +1798,7 @@ static void lossy_script(void)
     assert(event(MOVE, 0, -2000, 0) == 0);
     lossy_expect("9 0 0 0", 3000);
     assert(lossy_wait(big_text_back, 20000));
+    lossy.bytes_per_ms = 1000;
     clip_line(clip_want, sizeof clip_want);
     heard("pointer on server\npointer on right-hand-screen\npointer on server\n");
 

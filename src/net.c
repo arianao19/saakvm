@@ -377,20 +377,6 @@ static int tune_socket(int fd)
     return 1;
 }
 
-int send_all(int fd, const uint8_t *buf, size_t size)
-{
-    size_t used = 0;
-    while (used < size) {
-        ssize_t n = send(fd, buf + used, size - used, MSG_NOSIGNAL);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n <= 0)
-            return 0;
-        used += (size_t)n;
-    }
-    return 1;
-}
-
 /* Monotonic: deadlines must not move when NTP or the user sets the clock. */
 static uint64_t now_ms(void)
 {
@@ -414,13 +400,7 @@ static uint64_t now_ms(void)
 #endif
 }
 
-/* An interrupted wait or transfer is retried; Winsock never reports through errno. */
-#ifdef _WIN32
-#define INTERRUPTED 0
-#else
-#define INTERRUPTED (errno == EINTR)
-#endif
-
+/* Only a stop signal interrupts these waits; they fail so that it is seen. */
 static int send_deadline(int fd, const uint8_t *buf, size_t size, uint64_t deadline)
 {
     size_t used = 0;
@@ -433,13 +413,11 @@ static int send_deadline(int fd, const uint8_t *buf, size_t size, uint64_t deadl
         FD_ZERO(&ready);
         FD_ADD(fd, &ready);
         int n = select(fd + 1, NULL, &ready, NULL, &tv);
-        if (n < 0 && !INTERRUPTED)
+        if (n < 0)
             return 0;
-        if (n <= 0)
+        if (!n)
             continue;
         ssize_t c = send(fd, buf + used, size - used, MSG_NOSIGNAL);
-        if (c < 0 && INTERRUPTED)
-            continue;
         if (c <= 0)
             return 0;
         used += (size_t)c;
@@ -459,18 +437,24 @@ static int recv_deadline(int fd, uint8_t *buf, size_t size, uint64_t deadline)
         FD_ZERO(&ready);
         FD_ADD(fd, &ready);
         int n = select(fd + 1, &ready, NULL, NULL, &tv);
-        if (n < 0 && !INTERRUPTED)
+        if (n < 0)
             return 0;
-        if (n <= 0)
+        if (!n)
             continue;
         ssize_t c = read_socket(fd, buf + used, size - used);
-        if (c < 0 && INTERRUPTED)
-            continue;
         if (c <= 0)
             return 0;
         used += (size_t)c;
     }
     return 1;
+}
+
+/* Links of 16 KB/s were seen to have no room for 8 s at a time while a long clipboard drained. */
+enum { SEND_MS = 10000 };
+
+int send_all(int fd, const uint8_t *buf, size_t size)
+{
+    return send_deadline(fd, buf, size, now_ms() + SEND_MS);
 }
 
 int handshake(int fd, const uint8_t psk[KEY_SIZE], Session *s, int server)
