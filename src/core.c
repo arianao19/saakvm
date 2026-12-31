@@ -1,4 +1,5 @@
 #define _POSIX_C_SOURCE 200809L
+#define _XOPEN_SOURCE 700  /* glibc shows realpath() only with XSI */
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
@@ -1278,7 +1279,7 @@ static int run_client(const Config *config)
     return 0;
 }
 
-static int save_config(const Config *config, const char *path)
+static int replace_file(const Config *config, const char *path)
 {
     char tmp[1100], dir[1100];
     /* Ours alone: a GUI and the shell may write at once, and neither may remove the other's. */
@@ -1327,6 +1328,27 @@ static int save_config(const Config *config, const char *path)
     }
 #endif
     return 1;
+}
+
+/* A link, as dotfile managers place it, stays: the file behind it is replaced. */
+static int save_config(const Config *config, const char *path)
+{
+#ifdef _WIN32
+    return replace_file(config, path);
+#else
+    char *real = realpath(path, NULL);
+    int error = errno;
+    struct stat st;
+    if (!real && lstat(path, &st) == 0) {
+        errno = error;  /* a link that leads nowhere */
+        return 0;
+    }
+    int ok = replace_file(config, real ? real : path);
+    error = errno;
+    free(real);
+    errno = error;
+    return ok;
+#endif
 }
 
 /* One `run` per config file, so the GUI and a shell cannot both drive this machine's

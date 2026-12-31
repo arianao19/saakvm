@@ -2,6 +2,7 @@
  * only the OS layer (plat.h) replaced. The server's capture loop is the script below; the
  * client's injection and clipboard write to a log the script reads back. */
 #define _POSIX_C_SOURCE 200809L  /* as core.c, whose headers this include comes before */
+#define _XOPEN_SOURCE 700
 #ifdef __APPLE__
 #define _DARWIN_C_SOURCE
 #endif
@@ -14,6 +15,7 @@ static FILE *real_stderr(void)
 }
 #undef stderr
 #define stderr core_err
+#undef _POSIX_C_SOURCE  /* FreeBSD's headers set it without the L, which -Werror refuses */
 #define main saakvm_main
 #include "../src/core.c"
 #undef main
@@ -1680,6 +1682,27 @@ static void config_ends(const char *dir, const char *key)
     f = fopen(path, "r");
     assert(f && fgets(shown, sizeof shown, f) && !strcmp(shown, "theirs") && fclose(f) == 0);
     unlink(path);
+
+#ifndef _WIN32
+    /* A link, as dotfile managers place it, stays one: the file behind it is written. */
+    struct stat st;
+    snprintf(file, sizeof file, "%s%clink", dir, SEPARATOR);
+    assert(symlink("c.conf", file) == 0);
+    config.quit = 1;
+    assert(save_config(&config, file));
+    assert(lstat(file, &st) == 0 && S_ISLNK(st.st_mode));
+    assert(lstat(conf, &st) == 0 && S_ISREG(st.st_mode) && (st.st_mode & 0777) == 0600);
+    f = fopen(conf, "r");
+    assert(f);
+    shown[fread(shown, 1, sizeof shown - 1, f)] = '\0';
+    fclose(f);
+    assert(strstr(shown, "quit_key = f1\n"));
+    /* One that leads nowhere is no place to write to. */
+    unlink(conf);
+    assert(!save_config(&config, file) && errno == ENOENT);
+    assert(lstat(file, &st) == 0 && S_ISLNK(st.st_mode));
+    unlink(file);
+#endif
     unlink(conf);
 }
 

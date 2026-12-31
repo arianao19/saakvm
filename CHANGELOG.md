@@ -50,6 +50,8 @@ the configuration file may change between minor versions; such changes are liste
 - Someone without the key who opened some 300 connections a second kept every new client out. A
   flood from one address, tried up to 4000 a second, no longer keeps out clients at others.
   On macOS, peers that hung up before they were accepted held up the rest too.
+- Saving replaced a configuration file that is a symbolic link, as dotfile managers make it, by a
+  plain file. The file behind the link is written now, and a link that leads nowhere is an error.
 - Two programs that wrote the configuration file at once, as a GUI and the shell, could leave it
   cut short.
 - A client whose server vanished within 2 seconds of the connection, before its first PING, never
