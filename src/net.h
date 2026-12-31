@@ -31,9 +31,8 @@ int seal(Session *s, uint8_t out[RECORD_SIZE], const uint8_t frame[FRAME_SIZE]);
 int open_record(Session *s, uint8_t frame[FRAME_SIZE], const uint8_t in[RECORD_SIZE]);
 int key_generate(const char *path);
 int key_load(uint8_t psk[KEY_SIZE], const char *path);
-int handshake(int fd, const uint8_t psk[KEY_SIZE], Session *s, int server);
+int handshake(int fd, const uint8_t psk[KEY_SIZE], Session *s);  /* the client's half; blocks */
 int net_listen(const char *port);
-int net_accept(int listener, const uint8_t psk[KEY_SIZE], Session *s);
 /* Nonblocking server side, for many peers on one thread. */
 int handshake_answer(Session *s, uint8_t tag_peer[TAG_SIZE], uint8_t reply[48],
                      const uint8_t psk[KEY_SIZE], const uint8_t peer_pub[32]);

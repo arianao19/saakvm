@@ -457,7 +457,7 @@ int send_all(int fd, const uint8_t *buf, size_t size)
     return send_deadline(fd, buf, size, now_ms() + SEND_MS);
 }
 
-int handshake(int fd, const uint8_t psk[KEY_SIZE], Session *s, int server)
+int handshake(int fd, const uint8_t psk[KEY_SIZE], Session *s)
 {
     memset(s, 0, sizeof *s);
     Ephemeral own;
@@ -465,52 +465,18 @@ int handshake(int fd, const uint8_t psk[KEY_SIZE], Session *s, int server)
         return 0;
 
     uint64_t deadline = now_ms() + 2000;
-    uint8_t peer_pub[32];
-    uint8_t tag_own[TAG_SIZE], tag_peer[TAG_SIZE];
-    uint8_t recv_tag[TAG_SIZE];
-    int ok = 0;
-
-    if (!server) {
-        uint8_t in[48];
-        if (!send_deadline(fd, own.pub, 32, deadline))
-            goto out;
-        if (!recv_deadline(fd, in, 48, deadline))
-            goto out;
-        memcpy(peer_pub, in, 32);
-        if (!session_derive(s, tag_own, tag_peer, psk, &own, peer_pub, 0))
-            goto out;
-        if (crypto_verify16(in + 32, tag_peer) != 0)
-            goto out;
-        if (!send_deadline(fd, tag_own, TAG_SIZE, deadline))
-            goto out;
-    } else {
-        uint8_t out[48];
-        if (!recv_deadline(fd, peer_pub, 32, deadline))
-            goto out;
-        if (!session_derive(s, tag_own, tag_peer, psk, &own, peer_pub, 1))
-            goto out;
-        memcpy(out, own.pub, 32);
-        memcpy(out + 32, tag_own, TAG_SIZE);
-        if (!send_deadline(fd, out, 48, deadline))
-            goto out;
-        if (!recv_deadline(fd, recv_tag, TAG_SIZE, deadline))
-            goto out;
-        if (crypto_verify16(recv_tag, tag_peer) != 0)
-            goto out;
-    }
-    ok = 1;
-
-out:
+    uint8_t in[48], tag_own[TAG_SIZE], tag_peer[TAG_SIZE];
+    int ok = send_deadline(fd, own.pub, 32, deadline)
+        && recv_deadline(fd, in, 48, deadline)
+        && session_derive(s, tag_own, tag_peer, psk, &own, in, 0)
+        && crypto_verify16(in + 32, tag_peer) == 0
+        && send_deadline(fd, tag_own, TAG_SIZE, deadline);
     crypto_wipe(&own, sizeof own);
-    crypto_wipe(peer_pub, sizeof peer_pub);
     crypto_wipe(tag_own, sizeof tag_own);
     crypto_wipe(tag_peer, sizeof tag_peer);
-    crypto_wipe(recv_tag, sizeof recv_tag);
-    if (!ok) {
+    if (!ok)
         crypto_wipe(s, sizeof *s);
-        return 0;
-    }
-    return 1;
+    return ok;
 }
 
 int net_listen(const char *port)
@@ -683,18 +649,6 @@ int net_poll(const int *fds, int count, uint8_t *readable)
     return 1;
 }
 
-int net_accept(int listener, const uint8_t psk[KEY_SIZE], Session *s)
-{
-    int fd = accept(listener, NULL, NULL);
-    if (fd < 0)
-        return -1;
-    if (!tune_socket(fd) || !handshake(fd, psk, s, 1)) {
-        net_close(fd);
-        return -1;
-    }
-    return fd;
-}
-
 /* A blocking connect to a dead host waits ~75-130 s; reconnecting clients need an answer sooner. */
 enum { CONNECT_MS = 3000 };
 
@@ -777,7 +731,7 @@ int net_connect(const char *host, const char *port, const uint8_t psk[KEY_SIZE],
     freeaddrinfo(addrs);
     if (fd < 0)
         return -1;
-    if (!tune_socket(fd) || !handshake(fd, psk, s, 0)) {
+    if (!tune_socket(fd) || !handshake(fd, psk, s)) {
         net_close(fd);
         return -1;
     }

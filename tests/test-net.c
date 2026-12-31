@@ -281,9 +281,27 @@ static void core_spec(void)
     crypto_wipe(&srv, sizeof srv);
 }
 
+/* The server's half of the handshake, as client_input() in core.c goes through it. */
+static int answer(int fd, const uint8_t psk[KEY_SIZE], Session *s)
+{
+    uint8_t in[32], reply[48], tag[TAG_SIZE];
+    const size_t want[2] = {32, TAG_SIZE};
+    for (int step = 0; step < 2; ++step) {
+        for (size_t used = 0; used < want[step];) {
+            long n = net_recv(fd, in + used, want[step] - used);
+            if (n < 0)
+                return 0;
+            used += (size_t)n;
+        }
+        if (!step && (!handshake_answer(s, tag, reply, psk, in) || !send_all(fd, reply, sizeof reply)))
+            return 0;
+    }
+    return crypto_verify16(in, tag) == 0;
+}
+
 #ifdef _WIN32
 /* No fork() or socketpair(): the peer runs on a thread over loopback TCP, which
- * also covers net_listen, net_accept and net_connect. */
+ * also covers net_listen, net_accept_socket and net_connect. */
 typedef struct {
     int listener, ok;
     const uint8_t *psk;
@@ -313,13 +331,15 @@ static DWORD WINAPI serve_frame(LPVOID data)
 {
     Peer *peer = data;
     Session s;
-    int fd = net_accept(peer->listener, peer->psk, &s);
+    int fd = net_accept_socket(peer->listener);
+    assert(fd >= 0 && answer(fd, peer->psk, &s));
+    u_long blocking = 0;
+    assert(ioctlsocket((SOCKET)fd, FIONBIO, &blocking) == 0);
     uint8_t in[RECORD_SIZE], frame[FRAME_SIZE];
     Event e;
-    peer->ok = fd >= 0 && recv_all(fd, in, RECORD_SIZE)
+    peer->ok = recv_all(fd, in, RECORD_SIZE)
         && open_record(&s, frame, in) && decode(&e, frame) && e.kind == KEY_DOWN && e.code == 7;
-    if (fd >= 0)
-        net_close(fd);
+    net_close(fd);
     return 0;
 }
 
@@ -350,7 +370,9 @@ static DWORD WINAPI serve_none(LPVOID data)
 {
     Peer *peer = data;
     Session s;
-    peer->ok = net_accept(peer->listener, peer->psk, &s) < 0;
+    int fd = net_accept_socket(peer->listener);
+    peer->ok = fd >= 0 && !answer(fd, peer->psk, &s);
+    net_close(fd);
     return 0;
 }
 
@@ -373,28 +395,19 @@ static void socket_wrong_psk(void)
     crypto_wipe(psk_b, KEY_SIZE);
 }
 
+/* A server that takes the connection and says nothing is given up at the 2 s deadline, not later. */
 static void socket_stall(void)
 {
     char port[8];
     int listener = listen_any(port);
-    SOCKET client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    struct sockaddr_in address;
-    memset(&address, 0, sizeof address);
-    address.sin_family = AF_INET;
-    address.sin_port = htons((unsigned short)atoi(port));
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    assert(connect(client, (struct sockaddr *)&address, sizeof address) == 0);
-    char partial[31] = {0};
-    assert(send(client, partial, sizeof partial, 0) == sizeof partial);
     uint8_t psk[KEY_SIZE];
     assert(random_bytes(psk, KEY_SIZE));
     Session s;
     DWORD before = GetTickCount();
-    assert(net_accept(listener, psk, &s) < 0);
+    assert(net_connect("127.0.0.1", port, psk, &s) < 0);
     DWORD elapsed = GetTickCount() - before;
-    assert(elapsed >= 1800 && elapsed < 5000);  /* gives up at the 2 s deadline, not later */
+    assert(elapsed >= 1800 && elapsed < 5000);
     crypto_wipe(psk, KEY_SIZE);
-    closesocket(client);
     net_close(listener);
 }
 
@@ -422,18 +435,16 @@ static void socket_peer_dies(void)
 {
     uint8_t psk[KEY_SIZE];
     assert(random_bytes(psk, KEY_SIZE));
-    for (int server = 0; server <= 1; ++server) {
-        int sv[2];
-        tcp_pair(sv);
-        char partial[20] = {0};
-        assert(send((SOCKET)sv[1], partial, sizeof partial, 0) == sizeof partial);
-        net_close(sv[1]);
-        Session s;
-        DWORD before = GetTickCount();
-        assert(!handshake(sv[0], psk, &s, server));
-        assert(GetTickCount() - before < 1000);
-        net_close(sv[0]);
-    }
+    int sv[2];
+    tcp_pair(sv);
+    char partial[20] = {0};
+    assert(send((SOCKET)sv[1], partial, sizeof partial, 0) == sizeof partial);
+    net_close(sv[1]);
+    Session s;
+    DWORD before = GetTickCount();
+    assert(!handshake(sv[0], psk, &s));
+    assert(GetTickCount() - before < 1000);
+    net_close(sv[0]);
     crypto_wipe(psk, KEY_SIZE);
 }
 
@@ -474,7 +485,7 @@ static void write_pieces(int fd, const uint8_t *buf, size_t size)
 }
 
 typedef struct {
-    int fd, server;
+    int fd;
     const uint8_t *psk;
 } Pieces;
 
@@ -485,41 +496,32 @@ static DWORD WINAPI pieces_peer(LPVOID data)
     Session s;
     uint8_t in[48], own[TAG_SIZE], peer[TAG_SIZE], out[48];
     assert(ephemeral_make(&e));
-    if (p->server) {  /* the peer is a client */
-        write_pieces(p->fd, e.pub, 32);
-        assert(recv_all(p->fd, in, 48));
-        assert(session_derive(&s, own, peer, p->psk, &e, in, 0));
-        assert(crypto_verify16(in + 32, peer) == 0);
-        write_pieces(p->fd, own, TAG_SIZE);
-    } else {
-        assert(recv_all(p->fd, in, 32));
-        assert(session_derive(&s, own, peer, p->psk, &e, in, 1));
-        memcpy(out, e.pub, 32);
-        memcpy(out + 32, own, TAG_SIZE);
-        write_pieces(p->fd, out, 48);
-        assert(recv_all(p->fd, in, TAG_SIZE) && crypto_verify16(in, peer) == 0);
-    }
+    assert(recv_all(p->fd, in, 32));
+    assert(session_derive(&s, own, peer, p->psk, &e, in, 1));
+    memcpy(out, e.pub, 32);
+    memcpy(out + 32, own, TAG_SIZE);
+    write_pieces(p->fd, out, 48);
+    assert(recv_all(p->fd, in, TAG_SIZE) && crypto_verify16(in, peer) == 0);
     return 0;
 }
 
-/* The handshake waits for the rest of a message that arrives in pieces, in both roles. */
+/* The handshake waits for the rest of a message that arrives in pieces. The server
+ * meets such messages behind the proxy in test-core.c. */
 static void socket_pieces(void)
 {
     uint8_t psk[KEY_SIZE];
     assert(random_bytes(psk, KEY_SIZE));
-    for (int server = 0; server <= 1; ++server) {
-        int sv[2];
-        tcp_pair(sv);
-        Pieces peer = {sv[1], server, psk};
-        HANDLE thread = CreateThread(NULL, 0, pieces_peer, &peer, 0, NULL);
-        assert(thread);
-        Session s;
-        assert(handshake(sv[0], psk, &s, server));
-        assert(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
-        CloseHandle(thread);
-        net_close(sv[0]);
-        net_close(sv[1]);
-    }
+    int sv[2];
+    tcp_pair(sv);
+    Pieces peer = {sv[1], psk};
+    HANDLE thread = CreateThread(NULL, 0, pieces_peer, &peer, 0, NULL);
+    assert(thread);
+    Session s;
+    assert(handshake(sv[0], psk, &s));
+    assert(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
+    CloseHandle(thread);
+    net_close(sv[0]);
+    net_close(sv[1]);
     crypto_wipe(psk, KEY_SIZE);
 }
 
@@ -671,17 +673,16 @@ static void socket_tcp(void)
     CloseHandle(thread);
     net_close(fd);
 
-    /* The blocking accept with its handshake: a wrong key fails, the right one by name works. */
+    /* A wrong key fails, the right one by name works. */
     u_long blocking = 0;
     assert(ioctlsocket((SOCKET)listener, FIONBIO, &blocking) == 0);
     for (int right = 0; right <= 1; ++right) {
         Dial named = {port, psk, right};
         thread = CreateThread(NULL, 0, dial_named, &named, 0, NULL);
         assert(thread);
-        fd = net_accept(listener, psk, &s);
-        assert(right ? fd >= 0 && cloexec_set(fd) : fd < 0);
-        if (fd >= 0)
-            net_close(fd);
+        fd = net_accept_socket(listener);
+        assert(fd >= 0 && answer(fd, psk, &s) == right);
+        net_close(fd);
         assert(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
         CloseHandle(thread);
     }
@@ -806,7 +807,7 @@ static void socket_roundtrip(void)
     if (pid == 0) {
         close(sv[0]);
         Session s;
-        assert(handshake(sv[1], psk, &s, 1));
+        assert(answer(sv[1], psk, &s));
         uint8_t in[RECORD_SIZE];
         assert(read_all(sv[1], in, RECORD_SIZE));
         uint8_t frame[FRAME_SIZE];
@@ -818,7 +819,7 @@ static void socket_roundtrip(void)
     }
     close(sv[1]);
     Session s;
-    assert(handshake(sv[0], psk, &s, 0));
+    assert(handshake(sv[0], psk, &s));
     uint8_t frame[FRAME_SIZE];
     encode(frame, (Event){KEY_DOWN, 7, 0, 0});
     uint8_t record[RECORD_SIZE];
@@ -842,7 +843,7 @@ static void socket_wrong_psk(void)
         uint8_t psk[KEY_SIZE];
         assert(random_bytes(psk, KEY_SIZE));
         Session s;
-        assert(!handshake(sv[1], psk, &s, 1));
+        assert(!answer(sv[1], psk, &s));
         crypto_wipe(psk, KEY_SIZE);
         close(sv[1]);
         _exit(0);
@@ -851,7 +852,7 @@ static void socket_wrong_psk(void)
     uint8_t psk[KEY_SIZE];
     assert(random_bytes(psk, KEY_SIZE));
     Session s;
-    assert(!handshake(sv[0], psk, &s, 0));
+    assert(!handshake(sv[0], psk, &s));
     crypto_wipe(psk, KEY_SIZE);
     close(sv[0]);
     int status;
@@ -879,7 +880,7 @@ static void socket_stall(void)
     Session s;
     struct timeval before, after;
     gettimeofday(&before, NULL);
-    assert(!handshake(sv[0], psk, &s, 1));
+    assert(!handshake(sv[0], psk, &s));
     gettimeofday(&after, NULL);
     long elapsed = (after.tv_sec - before.tv_sec) * 1000
         + (after.tv_usec - before.tv_usec) / 1000;
@@ -896,22 +897,20 @@ static void socket_peer_dies(void)
 {
     uint8_t psk[KEY_SIZE];
     assert(random_bytes(psk, KEY_SIZE));
-    for (int server = 0; server <= 1; ++server) {
-        int sv[2];
-        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-        uint8_t partial[20] = {0};
-        assert(write(sv[1], partial, sizeof partial) == (ssize_t)sizeof partial);
-        close(sv[1]);
-        Session s;
-        struct timeval before, after;
-        gettimeofday(&before, NULL);
-        assert(!handshake(sv[0], psk, &s, server));
-        gettimeofday(&after, NULL);
-        long elapsed = (after.tv_sec - before.tv_sec) * 1000
-            + (after.tv_usec - before.tv_usec) / 1000;
-        assert(elapsed < 1000);
-        close(sv[0]);
-    }
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    uint8_t partial[20] = {0};
+    assert(write(sv[1], partial, sizeof partial) == (ssize_t)sizeof partial);
+    close(sv[1]);
+    Session s;
+    struct timeval before, after;
+    gettimeofday(&before, NULL);
+    assert(!handshake(sv[0], psk, &s));
+    gettimeofday(&after, NULL);
+    long elapsed = (after.tv_sec - before.tv_sec) * 1000
+        + (after.tv_usec - before.tv_usec) / 1000;
+    assert(elapsed < 1000);
+    close(sv[0]);
     crypto_wipe(psk, KEY_SIZE);
 }
 
@@ -947,45 +946,36 @@ static void write_pieces(int fd, const uint8_t *buf, size_t size)
     }
 }
 
-/* The handshake waits for the rest of a message that arrives in pieces, in both roles. */
+/* The handshake waits for the rest of a message that arrives in pieces. The server
+ * meets such messages behind the proxy in test-core.c. */
 static void socket_pieces(void)
 {
     uint8_t psk[KEY_SIZE];
     assert(random_bytes(psk, KEY_SIZE));
-    for (int server = 0; server <= 1; ++server) {
-        int sv[2];
-        assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
-        pid_t pid = fork();
-        assert(pid >= 0);
-        if (pid == 0) {
-            close(sv[0]);
-            Ephemeral e;
-            Session s;
-            uint8_t in[48], own[TAG_SIZE], peer[TAG_SIZE], out[48];
-            assert(ephemeral_make(&e));
-            if (server) {  /* the peer is a client */
-                write_pieces(sv[1], e.pub, 32);
-                assert(read_all(sv[1], in, 48));
-                assert(session_derive(&s, own, peer, psk, &e, in, 0));
-                assert(crypto_verify16(in + 32, peer) == 0);
-                write_pieces(sv[1], own, TAG_SIZE);
-            } else {
-                assert(read_all(sv[1], in, 32));
-                assert(session_derive(&s, own, peer, psk, &e, in, 1));
-                memcpy(out, e.pub, 32);
-                memcpy(out + 32, own, TAG_SIZE);
-                write_pieces(sv[1], out, 48);
-                assert(read_all(sv[1], in, TAG_SIZE) && crypto_verify16(in, peer) == 0);
-            }
-            _exit(0);
-        }
-        close(sv[1]);
-        Session s;
-        assert(handshake(sv[0], psk, &s, server));
+    int sv[2];
+    assert(socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0);
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
         close(sv[0]);
-        int status;
-        assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+        Ephemeral e;
+        Session s;
+        uint8_t in[32], own[TAG_SIZE], peer[TAG_SIZE], out[48];
+        assert(ephemeral_make(&e));
+        assert(read_all(sv[1], in, 32));
+        assert(session_derive(&s, own, peer, psk, &e, in, 1));
+        memcpy(out, e.pub, 32);
+        memcpy(out + 32, own, TAG_SIZE);
+        write_pieces(sv[1], out, 48);
+        assert(read_all(sv[1], in, TAG_SIZE) && crypto_verify16(in, peer) == 0);
+        _exit(0);
     }
+    close(sv[1]);
+    Session s;
+    assert(handshake(sv[0], psk, &s));
+    close(sv[0]);
+    int status;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     crypto_wipe(psk, KEY_SIZE);
 }
 
@@ -1093,7 +1083,7 @@ static void socket_tcp(void)
     assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     net_close(fd);
 
-    /* The blocking accept with its handshake: a wrong key fails, the right one by name works. */
+    /* A wrong key fails, the right one by name works. */
     assert(fcntl(listener, F_SETFL, fcntl(listener, F_GETFL) & ~O_NONBLOCK) == 0);
     for (int right = 0; right <= 1; ++right) {
         pid = fork();
@@ -1109,10 +1099,9 @@ static void socket_tcp(void)
                 net_close(c_fd);
             _exit(0);
         }
-        fd = net_accept(listener, psk, &s);
-        assert(right ? fd >= 0 && cloexec_set(fd) : fd < 0);
-        if (fd >= 0)
-            net_close(fd);
+        fd = net_accept_socket(listener);
+        assert(fd >= 0 && answer(fd, psk, &s) == right);
+        net_close(fd);
         assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
     }
 
@@ -1313,14 +1302,13 @@ static void handshake_refusals(void)
     assert(ephemeral_make(&e));
     memcpy(foreign, e.pub, 32);  /* a real key, then a tag made without the psk */
     const struct {
-        int server;
         const uint8_t *reply;
         size_t size;
     } cases[] = {
-        {0, zero, 0},      /* the server's side ends before it answers */
-        {0, zero, 48},     /* a low-order key: no shared secret */
-        {1, zero, 32},
-        {1, foreign, 48},
+        {zero, 0},      /* the server's side ends before it answers */
+        {zero, 47},
+        {zero, 48},     /* a low-order key: no shared secret */
+        {foreign, 48},
     };
     Session s, wiped;
     memset(&wiped, 0, sizeof wiped);
@@ -1334,11 +1322,13 @@ static void handshake_refusals(void)
         assert(shutdown(sv[1], SHUT_WR) == 0);
 #endif
         long before = clock_ms();
-        assert(!handshake(sv[0], psk, &s, cases[i].server));
+        assert(!handshake(sv[0], psk, &s));
         assert(clock_ms() - before < 1000 && !memcmp(&s, &wiped, sizeof s));
         net_close(sv[0]);
         net_close(sv[1]);
     }
+    uint8_t reply[48], tag[TAG_SIZE];
+    assert(!handshake_answer(&s, tag, reply, psk, zero));  /* the server refuses that key too */
     crypto_wipe(&e, sizeof e);
     crypto_wipe(psk, KEY_SIZE);
 }
@@ -1355,7 +1345,7 @@ static void socket_refusals(void)
     assert(clock_ms() - before < 1000);
     int listener = net_listen("0");
     assert(listener >= 0 && net_nonblocking(listener));
-    assert(net_accept(listener, psk, &s) < 0);
+    assert(net_accept_socket(listener) < 0);
     net_close(listener);
 }
 
