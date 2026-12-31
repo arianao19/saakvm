@@ -52,6 +52,8 @@ the configuration file may change between minor versions; such changes are liste
   On macOS, peers that hung up before they were accepted held up the rest too.
 - Saving replaced a configuration file that is a symbolic link, as dotfile managers make it, by a
   plain file. The file behind the link is written now, and a link that leads nowhere is an error.
+- Wayland server: after a monitor change with the pointer on a client the server took it to be
+  there still, and keys held there stayed held. The pointer comes back to the server now.
 - Two programs that wrote the configuration file at once, as a GUI and the shell, could leave it
   cut short.
 - A client whose server vanished within 2 seconds of the connection, before its first PING, never

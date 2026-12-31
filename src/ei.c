@@ -478,6 +478,15 @@ static int deliver(Taken *t, Event event)
     return verdict;
 }
 
+/* Brings the server home, unless it is home already (its client dropped); a toggle would leave. */
+static void come_home(Taken *t)
+{
+    if (deliver(t, (Event){MOVE, 0, 0, 0}) & CAPTURE_ACTIVE) {
+        deliver(t, (Event){KEY_DOWN, t->capture->hotkeys[0], 0, 0});
+        deliver(t, (Event){KEY_UP, t->capture->hotkeys[0], 0, 0});
+    }
+}
+
 /* The pointer hit an edge barrier: say so to the server as a push across that edge. */
 static void activated(Taken *t, const PortalSignal *s)
 {
@@ -601,14 +610,11 @@ int ei_capture(const Capture *capture)
             if (s.kind == PORTAL_ACTIVATED && !t.active)
                 activated(&t, &s);
             else if (s.kind == PORTAL_DEACTIVATED && t.active) {
-                /* The compositor took input back (e.g. Escape): bring the server home too,
-                 * unless it is home already (its client dropped); a toggle would leave. */
-                t.active = 0;
-                if (deliver(&t, (Event){MOVE, 0, 0, 0}) & CAPTURE_ACTIVE) {
-                    deliver(&t, (Event){KEY_DOWN, capture->hotkeys[0], 0, 0});
-                    deliver(&t, (Event){KEY_UP, capture->hotkeys[0], 0, 0});
-                }
+                t.active = 0;  /* the compositor took input back (e.g. Escape) */
+                come_home(&t);
             } else if (s.kind == PORTAL_DISABLED || s.kind == PORTAL_ZONES) {
+                if (t.active)
+                    come_home(&t);  /* and gives the input back, which nobody said was taken */
                 t.active = 0;
                 if (portal_arm(t.portal)) {
                     portal_bounds(t.portal, t.box);  /* arming succeeds only with zones */

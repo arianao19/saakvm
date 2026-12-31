@@ -1,4 +1,5 @@
-/* ei.c against a scripted EIS server (libeis) in a child process.
+/* ei.c against a scripted EIS server (libeis) in a child process, and its capture against a
+ * scripted portal.
  * Build: make test-ei (needs libei-dev and libeis-dev; not part of make test). */
 #define _POSIX_C_SOURCE 200809L
 
@@ -15,6 +16,7 @@
 
 #include "ei.h"
 #include "plat.h"
+#include "portal.h"
 
 /* The two platform calls ei.c makes. */
 uint64_t plat_now_ms(void)
@@ -148,8 +150,124 @@ static void pause_ms(long ms)
     nanosleep(&t, NULL);
 }
 
+/* ---- the InputCapture portal: what it says, and what is asked of it ---- */
+
+static int script[4], step;  /* PORTAL_* to come, PORTAL_NONE ends the capture */
+static char asked[64];       /* a letter each: r(elease), a(rm) */
+static int never[2];
+static struct eis *seatless;
+static int connected;        /* libei crashes when it is closed before that */
+
+void *portal_open(unsigned edges)
+{
+    (void)edges;
+    return script;
+}
+
+int portal_eis_fd(void *portal)
+{
+    (void)portal;
+    return eis_backend_fd_add_client(seatless);
+}
+
+int portal_fd(void *portal)
+{
+    (void)portal;
+    return never[0];
+}
+
+void portal_bounds(void *portal, int32_t box[4])
+{
+    (void)portal;
+    box[0] = box[1] = 0;
+    box[2] = 1024;
+    box[3] = 768;
+}
+
+int portal_next(void *portal, PortalSignal *out)
+{
+    (void)portal;
+    if (!connected || !script[step])
+        return 0;
+    *out = (PortalSignal){script[step++], 1, EDGE_RIGHT, 1023, 300};
+    return 1;
+}
+
+int portal_arm(void *portal)
+{
+    (void)portal;
+    strcat(asked, "a");
+    return 1;
+}
+
+void portal_release(void *portal, uint32_t activation, double x, double y)
+{
+    (void)portal;
+    (void)x;
+    (void)y;
+    assert(activation == 1);
+    strcat(asked, "r");
+}
+
+void portal_close(void *portal)
+{
+    (void)portal;
+}
+
+/* The core: a client on the right, crossed to by a push, left by the toggle or when it drops. */
+static int away, drops;
+
+static int event(Event e)
+{
+    if (e.kind == MOVE && e.x > 0)
+        away = 1;
+    else if (drops || (e.kind == KEY_DOWN && e.code == 0x41))
+        away = !away && !drops;
+    return away ? CAPTURE_SWALLOW | CAPTURE_ACTIVE : 0;
+}
+
+static long tick(void)
+{
+    eis_dispatch(seatless);
+    for (struct eis_event *e; (e = eis_get_event(seatless)); eis_event_unref(e))
+        if (eis_event_get_type(e) == EIS_EVENT_CLIENT_CONNECT) {
+            eis_client_connect(eis_event_get_client(e));
+            connected = 1;
+        }
+    return script[step] || !connected || connected++ < 5 ? 10 : -1;
+}
+
+/* However the compositor takes input back, the server comes home, and stays if it is already. */
+static void capture_ends(void)
+{
+    static const struct {
+        int signal, drops;
+        const char *asked;
+    } cases[] = {
+        {PORTAL_DEACTIVATED, 0, ""},  {PORTAL_DEACTIVATED, 1, ""},
+        {PORTAL_DISABLED, 0, "ra"},   {PORTAL_DISABLED, 1, "ra"},
+        {PORTAL_ZONES, 0, "ra"},      {PORTAL_ZONES, 1, "ra"},
+    };
+    assert(pipe(never) == 0 && (seatless = eis_new(NULL)) && eis_setup_backend_fd(seatless) == 0);
+    for (size_t i = 0; i < sizeof cases / sizeof *cases; ++i) {
+        const Capture capture = {event, tick, {0x41, 0x45}, 1, EDGE_RIGHT};
+        script[0] = PORTAL_ACTIVATED;
+        script[1] = cases[i].signal;
+        step = away = connected = 0;
+        drops = cases[i].drops;
+        asked[0] = '\0';
+        assert(ei_capture(&capture) == 0);
+        if (away || strcmp(asked, cases[i].asked) != 0) {
+            fprintf(stderr, "signal %d, dropped %d: away %d, asked %s\n", cases[i].signal, drops, away, asked);
+            exit(1);
+        }
+    }
+    eis_unref(seatless);
+}
+
 int main(void)
 {
+    capture_ends();
     char path[64];
     snprintf(path, sizeof path, "/tmp/saakvm-ei-%ld", (long)getpid());
     unlink(path);

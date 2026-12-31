@@ -55,9 +55,9 @@ test-net: tests/test-net.c src/net.c src/wire.c vendor/monocypher.c src/net.h sr
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $(LDFLAGS) -o $@ tests/test-net.c src/net.c src/wire.c vendor/monocypher.c $(LDLIBS)
 
 # Needs libei-dev and libeis-dev: ei.c against a scripted compositor.
-test-ei: tests/test-ei.c src/ei.c src/ei.h src/portal.c src/portal.h src/keymap.c src/wire.h src/plat.h
+test-ei: tests/test-ei.c src/ei.c src/ei.h src/portal.h src/keymap.c src/wire.h src/plat.h
 	$(CC) $(CPPFLAGS) $(INCLUDES) $(CFLAGS) $$(pkg-config --cflags libeis-1.0) $(LDFLAGS) -o $@ \
-	    tests/test-ei.c src/ei.c src/portal.c src/keymap.c \
+	    tests/test-ei.c src/ei.c src/keymap.c \
 	    $$(pkg-config --libs libeis-1.0) $$(test "$$(uname)" = Linux && echo -ldl)
 	./test-ei
 
