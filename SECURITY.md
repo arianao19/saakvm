@@ -11,7 +11,9 @@ Please do not open a public issue for a security problem. Expect a first answer 
 ## What Saakvm protects
 
 - Only peers that hold the shared key can connect. Without it a peer gets no further than the
-  handshake, which ends after 2 seconds.
+  handshake, which ends after 2 seconds. Peers in it share 32 places, and the address that holds
+  the most gives one up to an address that holds fewer. In tests with 4000 connections a second
+  from one address, for 30 seconds, clients at another connected within 2 seconds.
 - Every record is encrypted and authenticated (XChaCha20-Poly1305) with a key fresh to the
   session (X25519). A recorded session cannot be decrypted later even with the shared key.
 - Records carry an implicit counter, so replayed, reordered, dropped or reflected records end
@@ -24,6 +26,9 @@ Please do not open a public issue for a security problem. Expect a first answer 
 
 - Anyone with the key file can act as a server and type on every client. Keep it as you would
   keep an SSH private key.
+- A flood of connections can keep a client from connecting while it lasts, if it comes from the
+  client's own address, from many addresses (one host can have many in IPv6), or so fast that
+  the system's own queue is full. Clients that are connected stay.
 - The traffic's timing and volume are visible on the network.
 - A client accepts all input, and text for its clipboard, from its server.
 - The clipboard is shared: the text copied last goes to each client the pointer enters. A client

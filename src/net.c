@@ -580,14 +580,28 @@ int net_nonblocking(int fd)
     return set_blocking(fd, 0);
 }
 
-int net_accept_socket(int listener)
+int net_accept_socket(int listener, uint8_t from[16])
 {
-    int fd = accept(listener, NULL, NULL);
+    struct sockaddr_storage peer;
+    socklen_t size = sizeof peer;
+    int fd = accept(listener, (struct sockaddr *)&peer, &size);
     if (fd < 0)
-        return -1;
+#ifdef _WIN32
+        return WSAGetLastError() == WSAECONNRESET ? -2 : -1;
+#else
+        return errno == ECONNABORTED ? -2 : -1;
+#endif
+    /* macOS hands out a peer that has reset the connection: no address, and no option can be set. */
     if (!tune_socket(fd) || !net_nonblocking(fd)) {
         net_close(fd);
-        return -1;
+        return -2;
+    }
+    memset(from, 0, 16);
+    if (peer.ss_family == AF_INET6)
+        memcpy(from, &((struct sockaddr_in6 *)&peer)->sin6_addr, 16);
+    else if (peer.ss_family == AF_INET) {  /* as an IPv6 socket has it: ::ffff:a.b.c.d */
+        memset(from + 10, 0xFF, 2);
+        memcpy(from + 12, &((struct sockaddr_in *)&peer)->sin_addr, 4);
     }
     return fd;
 }

@@ -281,6 +281,8 @@ static void core_spec(void)
     crypto_wipe(&srv, sizeof srv);
 }
 
+static uint8_t from[16];  /* the address of the peer accepted last */
+
 /* The server's half of the handshake, as client_input() in core.c goes through it. */
 static int answer(int fd, const uint8_t psk[KEY_SIZE], Session *s)
 {
@@ -331,7 +333,7 @@ static DWORD WINAPI serve_frame(LPVOID data)
 {
     Peer *peer = data;
     Session s;
-    int fd = net_accept_socket(peer->listener);
+    int fd = net_accept_socket(peer->listener, from);
     assert(fd >= 0 && answer(fd, peer->psk, &s));
     u_long blocking = 0;
     assert(ioctlsocket((SOCKET)fd, FIONBIO, &blocking) == 0);
@@ -370,7 +372,7 @@ static DWORD WINAPI serve_none(LPVOID data)
 {
     Peer *peer = data;
     Session s;
-    int fd = net_accept_socket(peer->listener);
+    int fd = net_accept_socket(peer->listener, from);
     peer->ok = fd >= 0 && !answer(fd, peer->psk, &s);
     net_close(fd);
     return 0;
@@ -655,8 +657,10 @@ static void socket_tcp(void)
         assert(net_poll(lfds, 1, ready));
     }
     assert(ready[0]);
-    int fd = net_accept_socket(listener);
+    int fd = net_accept_socket(listener, from);
     assert(fd >= 0 && cloexec_set(fd));
+    static const uint8_t loopback[16] = {[10] = 0xFF, 0xFF, 127, 0, 0, 1};
+    assert(!memcmp(from, loopback, sizeof from));
     uint8_t in[48], reply[48], tag[TAG_SIZE], frame[FRAME_SIZE];
     Session s;
     Event e;
@@ -680,7 +684,7 @@ static void socket_tcp(void)
         Dial named = {port, psk, right};
         thread = CreateThread(NULL, 0, dial_named, &named, 0, NULL);
         assert(thread);
-        fd = net_accept_socket(listener);
+        fd = net_accept_socket(listener, from);
         assert(fd >= 0 && answer(fd, psk, &s) == right);
         net_close(fd);
         assert(WaitForSingleObject(thread, 10000) == WAIT_OBJECT_0);
@@ -1066,8 +1070,10 @@ static void socket_tcp(void)
         assert(net_poll(lfds, 1, ready));
     }
     assert(ready[0]);
-    int fd = net_accept_socket(listener);
+    int fd = net_accept_socket(listener, from);
     assert(fd >= 0 && cloexec_set(fd) && (fcntl(fd, F_GETFL) & O_NONBLOCK));
+    static const uint8_t loopback[16] = {[10] = 0xFF, 0xFF, 127, 0, 0, 1};  /* on an IPv4 listener too */
+    assert(!memcmp(from, loopback, sizeof from));
     uint8_t in[48], reply[48], tag[TAG_SIZE], frame[FRAME_SIZE];
     Session s;
     Event e;
@@ -1099,7 +1105,7 @@ static void socket_tcp(void)
                 net_close(c_fd);
             _exit(0);
         }
-        fd = net_accept_socket(listener);
+        fd = net_accept_socket(listener, from);
         assert(fd >= 0 && answer(fd, psk, &s) == right);
         net_close(fd);
         assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
@@ -1345,7 +1351,7 @@ static void socket_refusals(void)
     assert(clock_ms() - before < 1000);
     int listener = net_listen("0");
     assert(listener >= 0 && net_nonblocking(listener));
-    assert(net_accept_socket(listener) < 0);
+    assert(net_accept_socket(listener, from) < 0);
     net_close(listener);
 }
 

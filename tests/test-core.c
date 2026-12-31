@@ -229,12 +229,13 @@ static int event(int kind, int code, int x, int y)
 }
 
 /* A backend sleeps for what tick() returns: never negative while running, never past 100 ms. */
-static void tick(void)
+static long tick(void)
 {
     if (frozen)
         server.due = 0;  /* a clock that stands still never reaches the next deadline */
     long wait = capture->tick();
     assert(wait >= 0 && wait <= 100);
+    return wait;
 }
 
 static void tick_until(int (*done)(void))
@@ -725,6 +726,134 @@ static void stuff(const Peer *p)
         assert(++sends < 100);
 }
 
+enum { WAITS, REFUSED, ADMITTED };
+
+static int from_here(void)
+{
+    int n = 0;
+    for (int i = 0; i < server.count; ++i)
+        n += server.client[i].fd >= 0 && !server.client[i].from[0];
+    return n;
+}
+
+/* One more peer from here, when n of those in the places are from elsewhere and all have been
+ * there for age ms, or 1 ms more if they are fewer. It waits BURST_MS whatever their age, then
+ * this becomes of it. It stays connected as *kept. */
+static int newcomer(int n, uint64_t age, int *kept)
+{
+    tick();  /* sees that nobody waits */
+    for (int i = 0, k = 0; i < server.count; ++i)
+        if (server.client[i].fd >= 0)
+            server.client[i].from[0] = k++ < n;
+    int here = from_here();
+    static const uint64_t step[] = {0, BURST_MS - 1, 1};
+    uint8_t byte;
+    int fd = dial(listen_port, 0), result = WAITS;
+    for (int s = 0; s < 3; ++s) {
+        assert(result == WAITS);
+        skew += step[s];
+        for (int i = 0; i < server.count; ++i)
+            server.client[i].since = plat_now_ms() - age - (n > here && !server.client[i].from[0]);
+        for (int i = 0; i < (s < 2 ? 20 : 1500) && result == WAITS; ++i) {
+            tick();
+            pause_ms(1);
+            for (int k = 0; k < server.count; ++k)
+                if (server.client[k].since == plat_now_ms())
+                    result = ADMITTED;
+            if (net_recv(fd, &byte, 1) < 0)
+                result = REFUSED;
+        }
+    }
+    assert(open_clients() == PENDING_MAX);
+    assert(n <= here || from_here() == here + 1);  /* the many gave way, not the oldest */
+    *kept = fd;
+    return result;
+}
+
+/* An address that floods gets the places nobody else wants, and only those, even if it leaves
+ * and comes back so fast that they are never old. A peer from another address gets in after the
+ * time a burst of honest clients is given. One from the same address is told to come back until
+ * the oldest has had its grace. */
+static void handshake_flood(void)
+{
+    static const struct {
+        int elsewhere;
+        uint64_t age;
+        int result;
+    } then[] = {
+        {0, 1, REFUSED},
+        {PENDING_MAX, 1, ADMITTED},
+        {PENDING_MAX / 2 + 1, 1, ADMITTED},  /* 17 against 15 and this one */
+        {PENDING_MAX / 2, 1, REFUSED},
+        {0, HANDSHAKE_GRACE_MS - 1, REFUSED},
+        {0, HANDSHAKE_GRACE_MS, ADMITTED},
+    };
+    enum { CASES = sizeof then / sizeof *then };
+    enum { QUEUED = PENDING_MAX + 8 };
+    int raw[PENDING_MAX + CASES + QUEUED], n = 0;
+    while (n < PENDING_MAX)
+        raw[n++] = dial(listen_port, 0);
+    for (int i = 0; i < 1500 && open_clients() < PENDING_MAX; ++i) {
+        tick();
+        pause_ms(1);
+    }
+    for (int i = 0; i < CASES; ++i)
+        assert(newcomer(then[i].elsewhere, then[i].age, &raw[n++]) == then[i].result);
+
+    /* All who wait have their answer at once, or a flood would fill the system's queue. */
+    tick();
+    int first = n;
+    while (n < first + QUEUED)
+        raw[n++] = dial(listen_port, 0);
+    pause_ms(50);
+    tick();
+    skew += BURST_MS;
+    for (int i = 0; i < server.count; ++i)
+        server.client[i].since = plat_now_ms() - 1;
+    tick();
+    pause_ms(50);
+    uint8_t byte;
+    for (int i = first; i < n; ++i)
+        assert(net_recv(raw[i], &byte, 1) < 0);
+    assert(open_clients() == PENDING_MAX);
+    while (n)
+        net_close(raw[--n]);
+    tick_until(no_clients);
+}
+
+/* Peers that are gone before they are accepted hold up nobody. macOS hands them out dead. */
+static void handshake_gone(void)
+{
+    for (int i = 0; i < 20; ++i)
+        reset_close(dial(listen_port, 0));
+    int fd = dial(listen_port, 0);
+    pause_ms(50);
+    assert(tick() <= BUSY_TICK_MS);
+    pause_ms(50);
+    tick();
+    assert(open_clients() == 1);
+    net_close(fd);
+    tick_until(no_clients);
+}
+
+/* A round of accepts ends with its time, however many wait: input comes first. */
+static void handshake_round(void)
+{
+    int a = dial(listen_port, 0), b = dial(listen_port, 0);
+    pause_ms(50);
+    server.due = 0;
+    fast_clock = 1;
+    tick();
+    fast_clock = 0;
+    assert(open_clients() == 1);
+    server.due = 0;
+    tick();
+    assert(open_clients() == 2);
+    net_close(a);
+    net_close(b);
+    tick_until(no_clients);
+}
+
 /* A client that never finishes its greeting, or never starts it, is let go quietly. */
 static void handshake_drops(void)
 {
@@ -796,6 +925,9 @@ static void handshake_drops(void)
     for (int i = 0; i <= PENDING_MAX; ++i)
         net_close(raw[i]);
     tick_until(no_clients);
+    handshake_flood();
+    handshake_gone();
+    handshake_round();
     crypto_wipe(&e, sizeof e);
     heard("");
 }
@@ -1730,7 +1862,8 @@ static int flow_pump(Flow *f, uint64_t now)
 static void lossy_pump(void)
 {
     uint64_t now = plat_now_ms();
-    for (int fd; (fd = net_accept_socket(proxy_listener)) >= 0;) {
+    uint8_t from[16];
+    for (int fd; (fd = net_accept_socket(proxy_listener, from)) >= 0;) {
         Pair *p = pairs;
         while (p < pairs + PAIRS && p->live)
             ++p;

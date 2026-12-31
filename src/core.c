@@ -485,14 +485,14 @@ static int keygen(const char *path)
 
 /* ---- server: many clients placed on a grid around this screen ---- */
 
-enum { PENDING_MAX = 32, HANDSHAKE_MS = 2000, HANDSHAKE_GRACE_MS = 500, BUSY_TICK_MS = 10, IDLE_TICK_MS = 100, ALL_BEAT_MS = 2000,
+enum { PENDING_MAX = 32, HANDSHAKE_MS = 2000, HANDSHAKE_GRACE_MS = 500, BURST_MS = 100, ACCEPT_MS = 2, BUSY_TICK_MS = 10, IDLE_TICK_MS = 100, ALL_BEAT_MS = 2000,
        LEFT_MS = 10000 };
 enum { KEYS, TAG, GREETING, RUNNING };  /* client states */
 
 typedef struct {
     int fd, state, cell;  /* cell: index in the layout, -1 = not placed */
     Session session;
-    uint8_t tag[TAG_SIZE], in[48];
+    uint8_t tag[TAG_SIZE], in[48], from[16];  /* from: its address */
     size_t used, name_used;
     uint64_t since, seen;
     char name[NAME_BYTES + 1];
@@ -522,6 +522,7 @@ static struct {
     uint8_t queue[(CLIP_MAX / 8 + 4096) * RECORD_SIZE];  /* a full text plus input sent while it drains */
     size_t q_head, q_tail;
     uint64_t next_all, next_active, due; /* due: earliest work; ticks before it return at once */
+    uint64_t full_since;  /* no place for a peer, and one waits; 0: none waits */
 } server;
 
 static void drop(int i, const char *why)
@@ -987,6 +988,26 @@ static int client_input(int i, uint64_t now)
     return 1;
 }
 
+/* Peers that have not proven the key get few slots. When they are full, picks the one that gives
+ * way to a peer from an address, or -1: come back later. The address with the most pays, so one
+ * that floods cannot lock the others out; among equals the oldest goes, once it has had time. */
+static int make_room(const int *pending, int count, const uint8_t from[16], uint64_t now)
+{
+    int victim = -1, most = 0, own = 0;
+    for (int i = 0; i < count; ++i) {
+        const Client *c = &server.client[pending[i]];
+        int held = 0;
+        for (int k = 0; k < count; ++k)
+            held += !memcmp(server.client[pending[k]].from, c->from, sizeof c->from);
+        own += !memcmp(c->from, from, sizeof c->from);
+        if (held > most || (held == most && c->since < server.client[victim].since)) {
+            most = held;
+            victim = pending[i];
+        }
+    }
+    return most > own + 1 || (count && now - server.client[victim].since >= HANDSHAKE_GRACE_MS) ? victim : -1;
+}
+
 static long server_tick(void)
 {
     uint64_t now = plat_now_ms();
@@ -1026,48 +1047,52 @@ static long server_tick(void)
     for (int k = 1; k < n; ++k)
         if (readable[k] && server.client[index[k]].fd >= 0)
             shaking |= client_input(index[k], now);
-    if (readable[0]) {
-        /* A bounded batch per tick: the rest wait in the backlog, input keeps flowing. */
-        for (int batch = 0; batch < PENDING_MAX; ++batch) {
-            /* Peers that have not proven the key get few slots. When they are full, the oldest
-             * gives way once it has had time to finish: a flood cannot lock placed clients
-             * out, and a burst of real clients does not push each other out. */
-            int i = 0, free_slot = -1, oldest = -1, pending = 0;
+    if (!readable[0]) {
+        server.full_since = 0;
+    } else {
+        /* All who wait, or a flood fills the backlog, but for a moment only: input keeps flowing. */
+        shaking = 1;
+        uint64_t began = plat_now_ms();
+        do {
+            int i = 0, free_slot = -1, pending[PENDING_MAX], count = 0;
             for (; i < SCREENS; ++i) {
                 const Client *o = &server.client[i];
                 if (o->fd < 0) {
                     if (free_slot < 0)
                         free_slot = i;
                 } else if (o->state < GREETING) {
-                    ++pending;
-                    if (oldest < 0 || o->since < server.client[oldest].since)
-                        oldest = i;
+                    pending[count++] = i;
                 }
             }
-            int full = pending >= PENDING_MAX || free_slot < 0;
-            if (full && oldest >= 0 && now - server.client[oldest].since < HANDSHAKE_GRACE_MS)
+            int full = count >= PENDING_MAX || free_slot < 0;
+            /* A burst of real clients needs a moment, not a refusal: the rest wait in the backlog.
+             * Once, until nobody waits: a flood renews the places, and must not renew this. */
+            if (full && !server.full_since)
+                server.full_since = now;
+            if (full && count && now - server.full_since < BURST_MS)
                 break;
-            int fd = net_accept_socket(server.listener);
+            uint8_t from[16];
+            int fd = net_accept_socket(server.listener, from);
+            if (fd == -1)
+                break;
             if (fd < 0)
-                break;
-            if (full && oldest >= 0) {
-                drop(oldest, "handshake evicted");
-                free_slot = oldest;
-            }
-            i = free_slot;
+                continue;
+            i = full ? make_room(pending, count, from, now) : free_slot;
             if (i < 0) {
                 net_close(fd);
-                break;
+                continue;
             }
+            if (full)
+                drop(i, "handshake evicted");
             Client *c = &server.client[i];
             memset(c, 0, sizeof *c);
             c->fd = fd;
+            memcpy(c->from, from, sizeof from);
             c->cell = -1;
             c->since = c->seen = now;
             if (i >= server.count)
                 server.count = i + 1;
-            shaking = 1;
-        }
+        } while (plat_now_ms() - began < ACCEPT_MS);
     }
     /* Liveness for every client, well inside the 5 s silence limit. Only a client holding our
      * keys needs more (below); faster beats would wake every idle client's radio for nothing. */

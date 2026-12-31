@@ -47,6 +47,9 @@ the configuration file may change between minor versions; such changes are liste
   time. It now has 10 seconds, enough for a text copied there to follow the pointer.
 - macOS server: mouse buttons beyond the third and keys that Saakvm does not know, such as some
   function keys, worked on the Mac while the pointer was on a client. They go nowhere now.
+- Someone without the key who opened some 300 connections a second kept every new client out. A
+  flood from one address, tried up to 4000 a second, no longer keeps out clients at others.
+  On macOS, peers that hung up before they were accepted held up the rest too.
 - A client whose server vanished within 2 seconds of the connection, before its first PING, never
   noticed and never reconnected. It now gives up after 5 seconds, as at any later time.
 - A client sending a long clipboard to a server that had gone away hung until TCP gave up, and

@@ -37,7 +37,7 @@ int net_listen(const char *port);
 int handshake_answer(Session *s, uint8_t tag_peer[TAG_SIZE], uint8_t reply[48],
                      const uint8_t psk[KEY_SIZE], const uint8_t peer_pub[32]);
 int net_nonblocking(int fd);
-int net_accept_socket(int listener);                  /* -1 when none */
+int net_accept_socket(int listener, uint8_t from[16]);  /* and its IPv6 address; -1: none, -2: it is gone */
 long net_recv(int fd, uint8_t *buf, size_t size);    /* bytes, 0 = would block, -1 = closed */
 int net_send_now(int fd, const uint8_t *buf, size_t size);  /* all or fail, never blocks */
 long net_send_some(int fd, const uint8_t *buf, size_t size); /* bytes, 0 = would block, -1 = error */
