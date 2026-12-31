@@ -1,4 +1,5 @@
-/* The macOS backend's event callback, fed with events that are made but never posted. */
+/* The macOS backend: its event callback fed with events that are made but never posted, and its
+ * clipboard on a pasteboard nobody else reads. */
 #undef NDEBUG
 #include <ApplicationServices/ApplicationServices.h>
 #define CGAssociateMouseAndMouseCursorPosition(on) ((void)(on), kCGErrorSuccess)  /* the real one holds the cursor */
@@ -51,8 +52,35 @@ static int button(int number, int down)
     return passes(type, CGEventCreateMouseEvent(NULL, type, CGPointMake(0, 0), (CGMouseButton)number));
 }
 
+/* On a pasteboard of its own: the user's is not touched. */
+static void clipboard(void)
+{
+    static const CFStringRef marks[] = {NULL, CFSTR("org.example.other"), CFSTR("org.nspasteboard.ConcealedType"),
+                                        CFSTR("org.nspasteboard.TransientType")};
+    PasteboardRef board;
+    assert(PasteboardCreate(kPasteboardUniqueName, &board) == noErr);
+    CFDataRef text = CFDataCreate(NULL, (const UInt8 *)"hunter2", 7), empty = CFDataCreate(NULL, NULL, 0);
+    char got[8];
+    for (int i = 0; i < 4; ++i) {
+        assert(PasteboardClear(board) == noErr);
+        PasteboardSynchronize(board);
+        assert(PasteboardPutItemFlavor(board, (PasteboardItemID)1, UTF8_TEXT, text, 0) == noErr);
+        assert(!marks[i] || PasteboardPutItemFlavor(board, (PasteboardItemID)1, marks[i], empty, 0) == noErr);
+        assert(text_of(board, got, sizeof got) == (i < 2 ? 7 : 0));
+    }
+    assert(PasteboardClear(board) == noErr);
+    PasteboardSynchronize(board);
+    assert(PasteboardPutItemFlavor(board, (PasteboardItemID)1, UTF8_TEXT, text, 0) == noErr);
+    assert(text_of(board, got, 7) == 7 && !memcmp(got, "hunter2", 7) && text_of(board, got, 6) == -1);
+    assert(PasteboardClear(board) == noErr);
+    CFRelease(empty);
+    CFRelease(text);
+    CFRelease(board);
+}
+
 int main(void)
 {
+    clipboard();
     static const Capture capture = {verdict, tick, {0x41, 0x45}, 1, 0};
     tap.capture = &capture;
     tap.timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 3600, 3600, 0, 0, ignore, NULL);
@@ -81,6 +109,6 @@ int main(void)
     }
 
     CFRelease(tap.timer);
-    puts("macOS event tests passed");
+    puts("macOS event and clipboard tests passed");
     return 0;
 }

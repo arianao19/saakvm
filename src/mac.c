@@ -93,12 +93,14 @@ void plat_warp(int32_t x, int32_t y)
 
 #define UTF8_TEXT CFSTR("public.utf8-plain-text")
 
-long plat_clip_get(void *context, char *buf, size_t size)
+static int has_flavor(PasteboardRef board, PasteboardItemID id, CFStringRef type)
 {
-    (void)context;
-    PasteboardRef board;
-    if (PasteboardCreate(kPasteboardClipboard, &board) != noErr)
-        return -1;
+    PasteboardFlavorFlags flags;
+    return PasteboardGetItemFlavorFlags(board, id, type, &flags) == noErr;
+}
+
+static long text_of(PasteboardRef board, char *buf, size_t size)
+{
     PasteboardSynchronize(board);
     ItemCount count = 0;
     PasteboardItemID id;
@@ -106,6 +108,9 @@ long plat_clip_get(void *context, char *buf, size_t size)
     long result = 0;
     if (PasteboardGetItemCount(board, &count) == noErr && count >= 1
         && PasteboardGetItemIdentifier(board, 1, &id) == noErr
+        /* nspasteboard.org: what password managers put on secrets, and on text of a moment */
+        && !has_flavor(board, id, CFSTR("org.nspasteboard.ConcealedType"))
+        && !has_flavor(board, id, CFSTR("org.nspasteboard.TransientType"))
         && PasteboardCopyItemFlavorData(board, id, UTF8_TEXT, &data) == noErr) {
         CFIndex n = CFDataGetLength(data);
         if ((size_t)n > size)
@@ -116,6 +121,16 @@ long plat_clip_get(void *context, char *buf, size_t size)
         }
         CFRelease(data);
     }
+    return result;
+}
+
+long plat_clip_get(void *context, char *buf, size_t size)
+{
+    (void)context;
+    PasteboardRef board;
+    if (PasteboardCreate(kPasteboardClipboard, &board) != noErr)
+        return -1;
+    long result = text_of(board, buf, size);
     CFRelease(board);
     return result;
 }

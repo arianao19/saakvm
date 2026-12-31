@@ -45,7 +45,8 @@ void plat_warp(int32_t x, int32_t y);
 
 /* Clipboard as UTF-8 text with LF line ends. context is the inject context on a
  * client and NULL on the server (the capture's own connection). get returns the
- * byte count (0 = empty or not text) or -1 when unavailable or larger than size. */
+ * byte count (0 = empty, not text, or marked as secret by a password manager) or -1 when
+ * unavailable or larger than size. */
 long plat_clip_get(void *context, char *buf, size_t size);
 void plat_clip_set(void *context, const char *text, size_t size);
 

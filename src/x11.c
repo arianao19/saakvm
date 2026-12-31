@@ -97,46 +97,79 @@ void plat_warp(int32_t x, int32_t y)
 
 /* ---- clipboard ---- */
 
+/* The clipboard as target, by end: its size, 0 when the owner has no such form, more than size
+ * when it does not fit, or -1 when the owner does not answer. */
+static long convert(Display *d, Window w, const char *target, int format, void *buf, size_t size, uint64_t end)
+{
+    Atom prop = XInternAtom(d, "SAAKVM_CLIP", False);
+    XConvertSelection(d, XInternAtom(d, "CLIPBOARD", False), XInternAtom(d, target, False), prop, w, CurrentTime);
+    XFlush(d);
+    XEvent e;
+    while (!XCheckTypedWindowEvent(d, w, SelectionNotify, &e)) {
+        if (plat_now_ms() >= end)
+            return -1;
+        struct pollfd fd = {ConnectionNumber(d), POLLIN, 0};
+        poll(&fd, 1, 10);
+    }
+    if (e.xselection.property == None)
+        return 0;
+    long result = (long)size + 1;
+    Atom type;
+    int got;
+    unsigned long n, after;
+    unsigned char *data = NULL;
+    if (XGetWindowProperty(d, w, prop, 0, (long)(size / 4 + 1), True, AnyPropertyType,
+                           &type, &got, &n, &after, &data) == Success && data) {
+        n *= format == 32 ? sizeof(long) : 1;  /* Xlib's idea of 32 bits */
+        /* INCR (very large) transfers are not followed: the size cap is far below them. */
+        if (type == XInternAtom(d, "INCR", False))
+            after = 1;
+        else if (got != format)
+            n = after = 0;
+        if (!after && n <= size) {
+            memcpy(buf, data, n);
+            result = (long)n;
+        }
+        XFree(data);
+    }
+    return result;
+}
+
+/* 1 when the clipboard has KDE's mark, which password managers set on every desktop, 0 when not,
+ * -1 when the owner does not say. xclip gives its text as any target, so only a mark that is
+ * listed counts. */
+static int secret(Display *d, Window w, uint64_t end)
+{
+    static const char name[] = "x-kde-passwordManagerHint";
+    Atom list[1024], mark = XInternAtom(d, name, False);
+    char hint[6];
+    int listed = 0;
+    long n = convert(d, w, "TARGETS", 32, list, sizeof list, end);
+    for (long i = 0; n <= (long)sizeof list && i < n / (long)sizeof *list; ++i)
+        listed |= list[i] == mark;
+    if (!listed)
+        return n < 0 || n > (long)sizeof list ? -1 : 0;
+    n = convert(d, w, name, 8, hint, sizeof hint, end);
+    return n <= 0 ? -1 : n == 6 && !memcmp(hint, "secret", 6);
+}
+
 long plat_clip_get(void *context, char *buf, size_t size)
 {
     Display *d = context ? context : capturing;
     if (!d)
         return -1;
-    Atom clipboard = XInternAtom(d, "CLIPBOARD", False), utf8 = XInternAtom(d, "UTF8_STRING", False);
-    Atom prop = XInternAtom(d, "SAAKVM_CLIP", False);
-    if (XGetSelectionOwner(d, clipboard) == None)
+    Atom clipboard = XInternAtom(d, "CLIPBOARD", False);
+    Window owner = XGetSelectionOwner(d, clipboard);
+    if (owner == None)
         return 0;
     Window w = XCreateSimpleWindow(d, DefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0);
-    XConvertSelection(d, clipboard, utf8, prop, w, CurrentTime);
-    XFlush(d);
     /* The owner answers through the server; give a slow application half a second. */
-    long result = -1;
-    XEvent e;
     uint64_t end = plat_now_ms() + 500;
-    int got = 0;
-    while (!(got = XCheckTypedWindowEvent(d, w, SelectionNotify, &e)) && plat_now_ms() < end) {
-        struct pollfd fd = {ConnectionNumber(d), POLLIN, 0};
-        poll(&fd, 1, 10);
-    }
-    if (got && e.xselection.property == None)
-        result = 0;
-    else if (got) {
-        Atom type;
-        int format;
-        unsigned long n, after;
-        unsigned char *data = NULL;
-        if (XGetWindowProperty(d, w, prop, 0, (long)(size / 4 + 1), True, AnyPropertyType,
-                               &type, &format, &n, &after, &data) == Success && data) {
-            /* INCR (very large) transfers are not followed: the size cap is far below them. */
-            if (format == 8 && !after && n <= size && type != XInternAtom(d, "INCR", False)) {
-                memcpy(buf, data, n);
-                result = (long)n;
-            }
-            XFree(data);
-        }
-    }
+    int marked = secret(d, w, end);  /* first: an owner may let go once it gave the text */
+    long n = marked ? 0 : convert(d, w, "UTF8_STRING", 8, buf, size, end);
+    Window last = XGetSelectionOwner(d, clipboard);  /* another's text may be marked */
     XDestroyWindow(d, w);
-    return result;
+    return marked < 0 || (last != owner && last != None) || n > (long)size ? -1 : n;
 }
 
 /* A requestor may vanish before the reply: BadWindow must not end the owner. */

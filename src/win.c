@@ -321,13 +321,27 @@ int plat_capture(const Capture *capture)
 
 /* ---- clipboard ---- */
 
+/* The marks password managers set for clipboard histories and for sync to other machines. */
+static int clip_secret(void)
+{
+    if (IsClipboardFormatAvailable(RegisterClipboardFormatA("ExcludeClipboardContentFromMonitorProcessing"))
+        || IsClipboardFormatAvailable(RegisterClipboardFormatA("Clipboard Viewer Ignore")))
+        return 1;
+    HANDLE handle = GetClipboardData(RegisterClipboardFormatA("CanUploadToCloudClipboard"));
+    const DWORD *may = handle && GlobalSize(handle) >= sizeof *may ? GlobalLock(handle) : NULL;
+    int secret = may && !*may;
+    if (may)
+        GlobalUnlock(handle);
+    return secret;
+}
+
 long plat_clip_get(void *context, char *buf, size_t size)
 {
     (void)context;
     if (!OpenClipboard(NULL))
         return -1;
     long result = 0;
-    HANDLE handle = GetClipboardData(CF_UNICODETEXT);
+    HANDLE handle = clip_secret() ? NULL : GetClipboardData(CF_UNICODETEXT);
     const WCHAR *text = handle ? GlobalLock(handle) : NULL;
     if (text) {
         /* n counts the NUL and CRLFs, so size is checked after conversion; CRLF -> LF at most halves it. */

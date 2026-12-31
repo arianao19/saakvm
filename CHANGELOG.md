@@ -74,6 +74,8 @@ the configuration file may change between minor versions; such changes are liste
 
 ### Changed
 
+- Text that a password manager marks as secret stays on its machine. Before, a copied password
+  went to every client the pointer entered.
 - On Windows 8 and later a client sees a closed server port at once, not after the 2 seconds
   Windows spends sending its SYN again after a reset. Older Windows keeps the 2 seconds.
 

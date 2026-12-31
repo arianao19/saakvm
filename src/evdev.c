@@ -324,11 +324,10 @@ void plat_warp(int32_t x, int32_t y)
 
 /* ---- clipboard: Wayland has no clipboard without a surface; wl-clipboard has one ---- */
 
-long plat_clip_get(void *context, char *buf, size_t size)
+/* The clipboard as type, by end: its size, 0 when there is no such form, more than size when it
+ * does not fit, or -1 when the owner does not answer. */
+static long paste(const char *type, char *buf, size_t size, uint64_t end)
 {
-    (void)context;
-    if (!getenv("WAYLAND_DISPLAY"))
-        return -1;
     /* fork rather than popen: a hung selection owner hangs wl-paste, which must be killable. */
     int out[2];
     if (pipe(out) != 0)
@@ -339,7 +338,7 @@ long plat_clip_get(void *context, char *buf, size_t size)
         dup2(out[1], 1);
         if (null >= 0)
             dup2(null, 2);
-        execlp("wl-paste", "wl-paste", "--no-newline", "--type", "text", (char *)NULL);
+        execlp("wl-paste", "wl-paste", "--no-newline", "--type", type, (char *)NULL);
         _exit(127);
     }
     close(out[1]);
@@ -349,7 +348,6 @@ long plat_clip_get(void *context, char *buf, size_t size)
     }
     size_t n = 0;
     int more = 0, done = 0;
-    uint64_t end = plat_now_ms() + 500;
     while (!done) {
         uint64_t now = plat_now_ms();
         struct pollfd fd = {out[0], POLLIN, 0};
@@ -373,7 +371,25 @@ long plat_clip_get(void *context, char *buf, size_t size)
     int status = -1;  /* reads as failure if waitpid cannot reap */
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
         ;
-    return more || done == 2 ? -1 : WIFEXITED(status) && WEXITSTATUS(status) == 0 ? (long)n : 0;
+    if (more)
+        return (long)size + 1;
+    return done == 2 ? -1 : WIFEXITED(status) && WEXITSTATUS(status) == 0 ? (long)n : 0;
+}
+
+long plat_clip_get(void *context, char *buf, size_t size)
+{
+    (void)context;
+    if (!getenv("WAYLAND_DISPLAY"))
+        return -1;
+    uint64_t end = plat_now_ms() + 500;
+    /* KDE's mark, which password managers set on every desktop. First: an owner may let go once
+     * it gave the text. */
+    char hint[6];
+    long n = paste("x-kde-passwordManagerHint", hint, sizeof hint, end);
+    if (n < 0 || (n == 6 && !memcmp(hint, "secret", 6)))
+        return n < 0 ? -1 : 0;
+    n = paste("text", buf, size, end);
+    return n > (long)size ? -1 : n;
 }
 
 void plat_clip_set(void *context, const char *text, size_t size)
