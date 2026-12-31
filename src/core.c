@@ -1281,8 +1281,11 @@ static int run_client(const Config *config)
 static int save_config(const Config *config, const char *path)
 {
     char tmp[1100], dir[1100];
-    if (snprintf(tmp, sizeof tmp, "%s.tmp", path) >= (int)sizeof tmp)
+    /* Ours alone: a GUI and the shell may write at once, and neither may remove the other's. */
+    if (snprintf(tmp, sizeof tmp, "%s.%ld.tmp", path, (long)getpid()) >= (int)sizeof tmp) {
+        errno = ENAMETOOLONG;
         return 0;
+    }
     /* Create the config directory and its parent (~/.config/saakvm) when missing. */
     memcpy(dir, path, strlen(path) + 1);  /* fits: tmp above is longer */
     char *slash = strrchr(dir, SEPARATOR);
@@ -1298,7 +1301,7 @@ static int save_config(const Config *config, const char *path)
         if (mkdir(dir, 0700) != 0 && errno != EEXIST)
             return 0;
     }
-    unlink(tmp);
+    unlink(tmp);  /* of a process that had our number and died */
     int fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     FILE *file = fd < 0 ? NULL : fdopen(fd, "w");
     if (!file) {

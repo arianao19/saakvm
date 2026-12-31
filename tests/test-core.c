@@ -1652,9 +1652,11 @@ static void config_ends(const char *dir, const char *key)
 
     /* Writes that cannot happen leave nothing behind. */
     config_default(&config);
-    memset(path, 'a', 1100);
+    for (int i = 0; i < 1100; ++i)
+        path[i] = i % 2 ? '/' : 'a';
     path[1100] = '\0';
-    assert(!save_config(&config, path));  /* too long */
+    errno = 0;
+    assert(!save_config(&config, path) && errno == ENAMETOOLONG);
     snprintf(file, sizeof file, "%s%cfile", dir, SEPARATOR);
     f = fopen(file, "w");
     assert(f && fclose(f) == 0);
@@ -1666,9 +1668,19 @@ static void config_ends(const char *dir, const char *key)
     snprintf(path, sizeof path, "%s%csub", dir, SEPARATOR);
     assert(mkdir(path, 0700) == 0);
     assert(!save_config(&config, path));  /* a directory where the file goes */
-    snprintf(file, sizeof file, "%s%csub.tmp", dir, SEPARATOR);
+    snprintf(file, sizeof file, "%s%csub.%ld.tmp", dir, SEPARATOR, (long)getpid());
     assert(!fopen(file, "r"));
     rmdir(path);
+
+    /* What another writer has begun is neither removed nor taken over. */
+    snprintf(path, sizeof path, "%s.tmp", conf);
+    f = fopen(path, "w");
+    assert(f && fputs("theirs", f) >= 0 && fclose(f) == 0);
+    assert(save_config(&config, conf));
+    f = fopen(path, "r");
+    assert(f && fgets(shown, sizeof shown, f) && !strcmp(shown, "theirs") && fclose(f) == 0);
+    unlink(path);
+    unlink(conf);
 }
 
 #ifndef _WIN32
