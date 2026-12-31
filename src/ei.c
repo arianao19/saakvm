@@ -329,6 +329,13 @@ static void absolute(Ei *e, Device *d, int32_t x, int32_t y)
     f.absolute(d->device, left + x * ((right - left) / w), top + y * ((bottom - top) / h));
 }
 
+void ei_desktop(void *context, int32_t width, int32_t height)
+{
+    Ei *e = context;
+    e->width = width;
+    e->height = height;
+}
+
 int ei_inject(void *context, Event input)
 {
     Ei *e = context;
@@ -542,6 +549,15 @@ static void received(Taken *t, struct ei_event *event)
     f.event_unref(event);
 }
 
+/* The size the server goes by, which it asks plat_screen for as well. */
+static void size_desktop(Taken *t)
+{
+    if (!plat_screen(&t->width, &t->height)) {
+        t->width = t->box[2];
+        t->height = t->box[3];
+    }
+}
+
 int ei_capture(const Capture *capture)
 {
     if (!load_receiver()) {
@@ -556,10 +572,7 @@ int ei_capture(const Capture *capture)
     if (!(t.portal = portal_open(capture->edges)))
         return 1;
     portal_bounds(t.portal, t.box);
-    if (!plat_screen(&t.width, &t.height)) {
-        t.width = t.box[2];
-        t.height = t.box[3];
-    }
+    size_desktop(&t);
     if (t.box[2] <= 0 || t.box[3] <= 0 || t.width <= 0 || t.height <= 0) {
         fputs("Input capture portal: no screen to capture on\n", stderr);
         portal_close(t.portal);
@@ -597,9 +610,10 @@ int ei_capture(const Capture *capture)
                 }
             } else if (s.kind == PORTAL_DISABLED || s.kind == PORTAL_ZONES) {
                 t.active = 0;
-                if (portal_arm(t.portal))
+                if (portal_arm(t.portal)) {
                     portal_bounds(t.portal, t.box);  /* arming succeeds only with zones */
-                else
+                    size_desktop(&t);
+                } else
                     t.stop = t.failed = 1;
             }
         }

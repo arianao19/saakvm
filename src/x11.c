@@ -56,15 +56,22 @@ static Display *open_display(void)
 /* ---- desktop ---- */
 
 static Display *capturing;  /* the capture connection, for pointer and warp */
+static Display *injecting;  /* the inject connection */
 
 int plat_screen(int32_t *width, int32_t *height)
 {
-    Display *display = capturing ? capturing : XOpenDisplay(NULL);
+    Display *own = capturing ? capturing : injecting;
+    Display *display = own ? own : XOpenDisplay(NULL);
     if (!display)
         return 0;
-    *width = DisplayWidth(display, DefaultScreen(display));
-    *height = DisplayHeight(display, DefaultScreen(display));
-    if (display != capturing)
+    /* DisplayWidth() keeps the size of when the connection opened; the root window is resized. */
+    Window root;
+    int x, y;
+    unsigned w = 0, h = 0, border, depth;
+    XGetGeometry(display, DefaultRootWindow(display), &root, &x, &y, &w, &h, &border, &depth);
+    *width = (int32_t)w;
+    *height = (int32_t)h;
+    if (display != own)
         XCloseDisplay(display);
     return *width > 0 && *height > 0;
 }
@@ -241,10 +248,20 @@ static int watch_motion(Display *display)
 typedef struct {
     Display *display;
     Window root;
+    int width, height;  /* of the root window */
     int grabbed, centre_x, centre_y, ref_x, ref_y;
     unsigned long warp;  /* serial of the pending centre warp, 0 when none */
     uint8_t down[256];  /* by X keycode, to tell repeats from presses */
 } Grab;
+
+/* Parks the pointer in the middle, where it can move any way. */
+static void recentre(Grab *g)
+{
+    g->centre_x = g->width / 2;
+    g->centre_y = g->height / 2;
+    g->warp = NextRequest(g->display);
+    XWarpPointer(g->display, None, g->root, 0, 0, 0, 0, g->centre_x, g->centre_y);
+}
 
 static void grab(Grab *g)
 {
@@ -261,8 +278,7 @@ static void grab(Grab *g)
     int wx, wy;
     unsigned mask;
     XQueryPointer(g->display, g->root, &root, &child, &g->ref_x, &g->ref_y, &wx, &wy, &mask);
-    g->warp = NextRequest(g->display);
-    XWarpPointer(g->display, None, g->root, 0, 0, 0, 0, g->centre_x, g->centre_y);
+    recentre(g);
     g->grabbed = 1;
 }
 
@@ -316,10 +332,8 @@ static Event translate(Grab *g, XEvent *x)
             /* Recentre only once the pointer has wandered half way to the nearest edge: a warp
              * per event doubles the X traffic, and no single event moves that far. */
             int slack = (g->centre_x < g->centre_y ? g->centre_x : g->centre_y) / 2;
-            if (!g->warp && (abs(g->ref_x - g->centre_x) > slack || abs(g->ref_y - g->centre_y) > slack)) {
-                g->warp = NextRequest(g->display);
-                XWarpPointer(g->display, None, g->root, 0, 0, 0, 0, g->centre_x, g->centre_y);
-            }
+            if (!g->warp && (abs(g->ref_x - g->centre_x) > slack || abs(g->ref_y - g->centre_y) > slack))
+                recentre(g);
             return (Event){MOVE, 0, dx, dy};
         }
         default:
@@ -364,19 +378,20 @@ int plat_capture(const Capture *capture)
     if (!(g.display = open_display()))
         return 1;
     g.root = DefaultRootWindow(g.display);
-    g.centre_x = DisplayWidth(g.display, DefaultScreen(g.display)) / 2;
-    g.centre_y = DisplayHeight(g.display, DefaultScreen(g.display)) / 2;
+    XSelectInput(g.display, g.root, StructureNotifyMask);  /* before the size is read: none is missed */
+    capturing = g.display;
+    int32_t width = 0, height = 0;
+    plat_screen(&width, &height);
+    g.width = width;
+    g.height = height;
     Bool detectable;
     XkbSetDetectableAutoRepeat(g.display, True, &detectable);
     hotkeys(&g, capture, 1);
     XSync(g.display, False);
     struct pollfd fd = {ConnectionNumber(g.display), POLLIN, 0};
-    capturing = g.display;
     int32_t last_x = 0, last_y = 0;
     int resync = 0, moved = 1;
     double push_x = 0, push_y = 0;  /* raw motion since the last read: the hand still moves at an edge */
-    int32_t right = DisplayWidth(g.display, DefaultScreen(g.display)) - 1;
-    int32_t bottom = DisplayHeight(g.display, DefaultScreen(g.display)) - 1;
     int raw = capture->track_pointer ? watch_motion(g.display) : -1;
     plat_pointer(&last_x, &last_y);
     long delay = capture->tick();
@@ -397,8 +412,8 @@ int plat_capture(const Capture *capture)
             dy = py - last_y;
             /* X stops the pointer at the screen edge; the raw motion says it is still pushed. */
             if (!dx && !dy) {
-                dx = px >= right && push_x > 0 ? 1 : px <= 0 && push_x < 0 ? -1 : 0;
-                dy = py >= bottom && push_y > 0 ? 1 : py <= 0 && push_y < 0 ? -1 : 0;
+                dx = px >= g.width - 1 && push_x > 0 ? 1 : px <= 0 && push_x < 0 ? -1 : 0;
+                dy = py >= g.height - 1 && push_y > 0 ? 1 : py <= 0 && push_y < 0 ? -1 : 0;
             }
             push_x = push_y = 0;
             if (mask & (Button1Mask | Button2Mask | Button3Mask)) {
@@ -461,6 +476,11 @@ int plat_capture(const Capture *capture)
 #endif
                 continue;
             }
+            if (x.type == ConfigureNotify && x.xconfigure.window == g.root) {
+                g.width = x.xconfigure.width;
+                g.height = x.xconfigure.height;
+                continue;
+            }
             Event event = translate(&g, &x);
             if (!event.kind && x.type != KeyPress)
                 continue;
@@ -493,11 +513,12 @@ int plat_capture(const Capture *capture)
 
 void *plat_inject_open(void)
 {
-    return open_display();
+    return injecting = open_display();
 }
 
 void plat_inject_close(void *context)
 {
+    injecting = NULL;
     XCloseDisplay(context);
 }
 

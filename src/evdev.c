@@ -271,6 +271,8 @@ int plat_capture(const Capture *capture)
 
 /* ---- desktop ---- */
 
+static int32_t desktop_w, desktop_h;  /* what plat_screen last said; ABS from the server is in it */
+
 /* Kernel input cannot see the desktop: SAAKVM_SCREEN=WxH, else the first connected
  * DRM output's preferred mode (Linux sysfs). */
 int plat_screen(int32_t *width, int32_t *height)
@@ -278,8 +280,8 @@ int plat_screen(int32_t *width, int32_t *height)
     const char *given = getenv("SAAKVM_SCREEN");
     long w = 0, h = 0;
     if (given && sscanf(given, "%ldx%ld", &w, &h) == 2 && w > 0 && h > 0 && w <= 65535 && h <= 65535) {
-        *width = (int32_t)w;
-        *height = (int32_t)h;
+        desktop_w = *width = (int32_t)w;
+        desktop_h = *height = (int32_t)h;
         return 1;
     }
     DIR *dir = opendir("/sys/class/drm");
@@ -299,8 +301,8 @@ int plat_screen(int32_t *width, int32_t *height)
         fclose(file);
         if (ok && w > 0 && h > 0 && w <= 65535 && h <= 65535) {
             closedir(dir);
-            *width = (int32_t)w;
-            *height = (int32_t)h;
+            desktop_w = *width = (int32_t)w;
+            desktop_h = *height = (int32_t)h;
             return 1;
         }
     }
@@ -388,6 +390,7 @@ void plat_clip_set(void *context, const char *text, size_t size)
 
 typedef struct {
     int fd, abs_fd;  /* abs_fd: absolute pointer for ABS, created on first use */
+    int32_t width, height;  /* the desktop abs_fd was made for */
     void *ei;        /* libei instead of uinput: Wayland without access to /dev/uinput */
 } Uinput;
 
@@ -426,6 +429,8 @@ static int open_absolute(Uinput *u)
         return 0;
     }
     u->abs_fd = fd;
+    u->width = width;
+    u->height = height;
     return 1;
 }
 
@@ -444,7 +449,7 @@ void *plat_inject_open(void)
             ei_close(ei);
             return NULL;
         }
-        *u = (Uinput){-1, -1, ei};
+        *u = (Uinput){-1, -1, 0, 0, ei};
         return u;
     }
     if (fd < 0) {
@@ -505,6 +510,8 @@ int plat_inject(void *context, Event input)
         if (input.kind == KEY_DOWN || input.kind == KEY_UP || input.kind == KEY_REPEAT)
             if (!(input.code = (uint16_t)hid_to_evdev(input.code)))
                 return 1;
+        if (input.kind == ABS)
+            ei_desktop(u->ei, desktop_w, desktop_h);
         return ei_inject(u->ei, input);
     }
     int ok = 1;
@@ -526,6 +533,12 @@ int plat_inject(void *context, Event input)
               && (!input.y || emit_raw(u->fd, EV_REL, REL_Y, input.y));
             break;
         case ABS:
+            /* The axes of a device are fixed once it exists: another desktop size takes another. */
+            if (u->abs_fd >= 0 && (u->width != desktop_w || u->height != desktop_h)) {
+                ioctl(u->abs_fd, UI_DEV_DESTROY);
+                close(u->abs_fd);
+                u->abs_fd = -1;
+            }
             if (u->abs_fd < 0 && !open_absolute(u))
                 return 0;
             return emit_raw(u->abs_fd, EV_ABS, ABS_X, input.x) && emit_raw(u->abs_fd, EV_ABS, ABS_Y, input.y)

@@ -83,6 +83,10 @@ frames that spell the name. The server matches the name to its layout and from t
 - sends RESET when the pointer leaves, and the client releases what the server held there;
 - sends CLIP and CLIP_DATA with the server's clipboard when the pointer enters, if it changed.
 
+Within about 2 seconds of its screen changing size, the client sends HELLO again with the new
+one, without NAME frames. A 0.1.0 server takes that for an error and drops the client, which
+connects again with the new size.
+
 The client sends CLIP and CLIP_DATA when its own clipboard changes while the pointer is on its
 screen.
 

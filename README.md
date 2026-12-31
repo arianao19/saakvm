@@ -148,7 +148,8 @@ docs/       manual page, protocol
 - On a Wayland server that uses the InputCapture portal, F8 works only while the pointer is
   on a client. Push the pointer across an edge to leave the server.
 - Kernel input on Linux cannot see the desktop size. Set `SAAKVM_SCREEN=WIDTHxHEIGHT` when the
-  guess from `/sys/class/drm` is wrong.
+  guess from `/sys/class/drm` is wrong. The guess follows a monitor that is plugged in, but not
+  a change of resolution.
 
 ## License
 

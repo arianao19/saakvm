@@ -369,6 +369,41 @@ static int echo(Event event, uint64_t *echoed)
     return put_frame(frame);
 }
 
+/* Client: what the last HELLO said, and when the screen was last looked at. */
+static struct {
+    uint16_t length;
+    int32_t width, height;
+    uint64_t looked;
+} hello;
+
+enum { LOOK_MS = 2000 };
+
+/* Monitors come and go and resolutions change. One we cannot say keeps the size we said last. */
+static int screen_changed(void)
+{
+    int32_t width, height;
+    if (!plat_screen(&width, &height) || (width == hello.width && height == hello.height)
+        || width > SCREEN_MAX || height > SCREEN_MAX)
+        return 0;
+    hello.width = width;
+    hello.height = height;
+    return 1;
+}
+
+/* A server too old to take a second HELLO drops us, and we return with the new size. */
+static int tell_screen(void)
+{
+    uint64_t now = plat_now_ms();
+    if (now - hello.looked < LOOK_MS)
+        return 1;
+    hello.looked = now;
+    if (!screen_changed())
+        return 1;
+    uint8_t frame[FRAME_SIZE];
+    encode(frame, (Event){HELLO, hello.length, hello.width, hello.height});
+    return put_frame(frame);
+}
+
 static int receive_stream(Emit emit, void *context)
 {
     Held held;
@@ -400,6 +435,7 @@ static int receive_stream(Emit emit, void *context)
         why = !decode(&event, frame)                                          ? "invalid frame"
               : !apply(&held, event, emit, context)                           ? "injection failed"
               : answer_pings && !echo(event, &echoed)                         ? "reply failed"
+              : answer_pings && event.kind == PING && !tell_screen()          ? "reply failed"
               : answer_pings && !client_clipboard(event, context)             ? "clipboard reply failed"
                                                                               : NULL;
         if (why) {
@@ -458,6 +494,7 @@ typedef struct {
     uint64_t since, seen;
     char name[NAME_BYTES + 1];
     int32_t width, height;
+    int resized;         /* since the last beat to all, which says so */
     uint64_t clip_hash;  /* text this client holds, valid when clip_has */
     int clip_has;
 } Client;
@@ -802,6 +839,19 @@ static int server_event(Event event)
     return server.active >= 0 && !(verdict & CAPTURE_STOP) ? verdict | CAPTURE_ACTIVE : verdict;
 }
 
+/* The size of client i's screen changed; the pointer, if there, stays on it. */
+static void resize(int i, Event event)
+{
+    Client *c = &server.client[i];
+    c->resized |= c->width != event.x || c->height != event.y;
+    c->width = event.x;
+    c->height = event.y;
+    if (server.active == i) {
+        server.x = clamp(server.x, 0, c->width - 1);
+        server.y = clamp(server.y, 0, c->height - 1);
+    }
+}
+
 /* A HELLO and its NAME frames identify the client and place it on the grid. */
 static void greet(int i, Event event)
 {
@@ -890,6 +940,8 @@ static int client_input(int i, uint64_t now)
             }
             if (c->state == GREETING)
                 greet(i, event);
+            else if (event.kind == HELLO)
+                resize(i, event);
             else if (event.kind == CLIP) {
                 /* Only the screen the user copied on may set the clipboard: the one the
                  * pointer is on or just left. Others are ignored, not dropped (races). */
@@ -1004,10 +1056,23 @@ static long server_tick(void)
     /* Liveness for every client, well inside the 5 s silence limit. Only a client holding our
      * keys needs more (below); faster beats would wake every idle client's radio for nothing. */
     if (now >= server.next_all) {
-        for (int i = 0; i < server.count; ++i)
-            if (server.client[i].fd >= 0 && server.client[i].state == RUNNING)
-                send_to(i, (Event){PING, 0, 0, 0});
+        for (int i = 0; i < server.count; ++i) {
+            Client *c = &server.client[i];
+            if (c->fd < 0 || c->state != RUNNING)
+                continue;
+            if (c->resized)  /* here, so that no client can fill the log */
+                fprintf(stderr, "client %s is now %ldx%ld\n", c->name, (long)c->width, (long)c->height);
+            c->resized = 0;
+            send_to(i, (Event){PING, 0, 0, 0});
+        }
         server.next_all = now + ALL_BEAT_MS;
+        /* Edges and crossings go by the desktop as it is now, not as it was at the start. */
+        int32_t width, height;
+        if (plat_screen(&width, &height) && (width != server.width || height != server.height)) {
+            server.width = width;
+            server.height = height;
+            fprintf(stderr, "server is now %ldx%ld\n", (long)width, (long)height);
+        }
     }
     /* The active client holding our keys hears from us often enough for its 1 s watchdog. */
     if (server.active >= 0 && holding(&server.held) && now >= server.next_active) {
@@ -1128,6 +1193,9 @@ static int run_client(const Config *config)
     fprintf(stderr, "client %s %ldx%ld connecting to %s:%s\n", name, (long)width, (long)height,
             config->host, config->port);
     answer_pings = 1;
+    hello.length = (uint16_t)strlen(name);
+    hello.width = width;
+    hello.height = height;
     int said = 0;
     /* Reconnect forever: a restarted or briefly unreachable server is routine. */
     while (!stopped) {
@@ -1141,9 +1209,11 @@ static int run_client(const Config *config)
         }
         said = 0;
         link_fd = fd;
-        size_t length = strlen(name);
+        size_t length = hello.length;
         uint8_t frame[FRAME_SIZE];
-        encode(frame, (Event){HELLO, (uint16_t)length, width, height});
+        screen_changed();
+        hello.looked = plat_now_ms();
+        encode(frame, (Event){HELLO, hello.length, hello.width, hello.height});
         int ok = put_frame(frame);
         for (size_t at = 0; ok && at < length; at += 8) {
             Event part = {NAME, (uint16_t)at, 0, 0};

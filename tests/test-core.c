@@ -45,6 +45,7 @@ static uint64_t skew;            /* moves the clock on: timeouts without the wai
 static int fast_clock;           /* every reading of the clock is a second later */
 static uint64_t frozen;          /* nonzero: the clock stands here (plus skew) */
 static int screen_mode;          /* 0 a screen, 1 none yet, 2 too large for the protocol */
+static int32_t wide;             /* the screen's width once it has changed, or 0 */
 static int inject_fails;
 static void (*scene)(void);      /* replaces the capture loop when set */
 
@@ -146,7 +147,7 @@ void plat_inject_close(void *context)
 
 int plat_screen(int32_t *width, int32_t *height)
 {
-    *width = screen_mode == 2 ? SCREEN_MAX + 1 : is_client ? 800 : 1024;
+    *width = screen_mode == 2 ? SCREEN_MAX + 1 : wide ? wide : is_client ? 800 : 1024;
     *height = is_client ? 600 : 768;
     return screen_mode != 1;
 }
@@ -806,6 +807,63 @@ static void fill_text(int seed)
     clipboard_size = CLIP_MAX;
 }
 
+/* Lets the 2 s between two looks at the server's own screen pass. */
+static void look(Peer *a, int32_t width)
+{
+    peer_send(a, (Event){PING, 0, 0, 0});  /* or it would be dropped as silent */
+    pause_ms(20);
+    tick();
+    wide = width;
+    skew += ALL_BEAT_MS;
+    tick();
+    assert(server.width == (width ? width : 1024));
+}
+
+static void screens_change(Peer *a)
+{
+    server.x = server.y = 384;
+    look(a, 2000);
+    heard("server is now 2000x768\n");
+    assert(event(MOVE, 0, 1000, 0) == 0 && server.active < 0);  /* over the old edge, not the new */
+    look(a, 600);
+    heard("server is now 600x768\n");
+    assert(event(MOVE, 0, 1, 0) == SWALLOW_ACTIVE && server.active == a->slot);
+    heard("pointer on a\n");
+    peer_expect(a, ABS, 0, 0, 300);
+    screen_mode = 1;  /* a screen that cannot be read just now keeps its size */
+    look(a, 600);
+    screen_mode = 0;
+
+    assert(event(MOVE, 0, 700, 0) == SWALLOW_ACTIVE && event(KEY_DOWN, 4, 0, 0) == SWALLOW_ACTIVE);
+    peer_expect(a, ABS, 0, 700, 300);
+    peer_expect(a, KEY_DOWN, 4, 0, 0);
+    for (int i = 0; i < 50; ++i)
+        peer_send(a, (Event){HELLO, 1, 400 + i % 2, 300});
+    for (int i = 0; i < 2; ++i)
+        peer_send(a, (Event){HELLO, 1, 400, 200});
+    for (int i = 0; i < 1500 && server.client[a->slot].height != 200; ++i) {
+        tick();
+        pause_ms(1);
+    }
+    heard("");
+    look(a, 600);
+    heard("client a is now 400x200\n");  /* once, however often it changed or was said again */
+    peer_send(a, (Event){HELLO, 1, 400, 200});
+    look(a, 600);
+    heard("");
+    assert(server.x == 399 && server.y == 199 && server.active == a->slot);
+    assert(event(MOVE, 0, 0, -10) == SWALLOW_ACTIVE && event(KEY_UP, 4, 0, 0) == SWALLOW_ACTIVE);
+    peer_expect(a, ABS, 0, 399, 189);
+    peer_expect(a, KEY_UP, 4, 0, 0);
+    assert(event(MOVE, 0, -400, 0) == 0 && server.active < 0);
+    heard("pointer on server\n");
+    assert(warp_x == 599);
+    peer_expect(a, RESET, 0, 0, 0);
+    peer_send(a, (Event){HELLO, 1, 800, 600});
+    look(a, 0);
+    heard("client a is now 800x600\nserver is now 1024x768\n");
+}
+
 /* Server 1024x768 with "a" at 1,0 and "b" at -1,0; peers stand in for the clients. The
  * clock stands still, so only skew lets a timeout pass, however slow the machine. */
 static void peers_script(void)
@@ -852,6 +910,10 @@ static void peers_script(void)
     }
     heard("client b connected 1280x1024 at -1,0\nclient b left (unexpected frame)\n");
     peer_dropped(b.fd);
+
+    /* Either screen changes size, with the pointer over there and a key held: crossings go by the
+     * new edges, the pointer stays on the screen and the key is let go as ever. */
+    screens_change(&a2);
 
     /* A client that leaves halfway through sending its clipboard. */
     assert(event(KEY_DOWN, 0x41, 0, 0) == SWALLOW_ACTIVE && event(KEY_UP, 0x41, 0, 0) == SWALLOW_ACTIVE);
@@ -1127,6 +1189,36 @@ static void receive_ends(void)
     fast_clock = 0;
     heard("Input session ended: timeout, peer silent.\n");
     close_link();
+
+    /* A screen that changed size goes out as another HELLO, once, at a PING, unless it is as
+     * before or larger than the protocol can say. */
+    static const int32_t widths[] = {800, 801, SCREEN_MAX - 1, SCREEN_MAX, SCREEN_MAX + 1};
+    is_client = 1;
+    for (int i = 0; i < 5; ++i) {
+        open_link();
+        hello.length = 1;
+        hello.width = 800;
+        hello.height = 600;
+        hello.looked = 0;
+        wide = widths[i];
+        send_event((Event){PING, 0, 0, 0});
+        send_event((Event){PING, 0, 0, 0});
+        assert(shutdown(SOCK(sent_on), 1) == 0);
+        receive_stream(inject, NULL);
+        said();
+        net_close(link_fd);
+        link_fd = -1;
+        int hellos = 0;
+        while (recv(SOCK(sent_on), (char *)record, RECORD_SIZE, 0) == RECORD_SIZE) {
+            assert(open_record(&server_side, frame, record) && decode(&e, frame));
+            if (e.kind == HELLO)
+                assert(++hellos == 1 && e.code == 1 && e.x == widths[i] && e.y == 600);
+        }
+        assert(hellos == (i > 0 && i < 4));
+        net_close(sent_on);
+    }
+    is_client = 0;
+    wide = 0;
 
     /* A held key that cannot be let go in a silence ends it at once. */
     open_link();

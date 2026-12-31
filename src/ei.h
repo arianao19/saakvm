@@ -7,6 +7,7 @@
  * missing. Key codes given to ei_inject are evdev codes. */
 void *ei_open(void);
 int ei_inject(void *context, Event event);
+void ei_desktop(void *context, int32_t width, int32_t height);  /* the size ABS is in from now on */
 void ei_close(void *context);
 
 /* Wayland capture through the InputCapture portal; plat_capture's contract, except that
