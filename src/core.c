@@ -258,7 +258,7 @@ static int report(void *context, Event input)
 static uint8_t partial[RECORD_SIZE];
 static size_t partial_used;
 
-/* Before the first frame, wait for a peer without a deadline; the watchdog starts at its first byte. */
+/* Idle, as on a pipe before its first frame, waits without a deadline; the watchdog starts at the first byte. */
 static int read_frame(uint8_t out[FRAME_SIZE], int idle)
 {
     int fd = link_fd >= 0 ? link_fd : STDIN_FILENO;
@@ -375,7 +375,8 @@ static int receive_stream(Emit emit, void *context)
     memset(&held, 0, sizeof held);
     uint8_t frame[FRAME_SIZE];
     Event event;
-    int status, first = 1, silent = 0;
+    /* A server that finished the handshake owes a PING within 2 s; a pipe may wait for its writer. */
+    int status, first = link_fd < 0, silent = 0;
     const char *why = "release failed";
     uint64_t echoed = plat_now_ms();
     partial_used = 0;

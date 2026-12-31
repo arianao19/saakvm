@@ -1042,11 +1042,14 @@ static void close_link(void)
 }
 
 static int fail_kinds;  /* event kinds whose injection fails, a bit each */
+static int then_silence;  /* the next injected event is the last: the clock runs fast after it */
 
 /* An injector: Cmd-C (HID 0x06) copies a text, as in plat_inject. */
 static int inject(void *context, Event event)
 {
     (void)context;
+    fast_clock |= then_silence;
+    then_silence = 0;
     if (fail_kinds & 1 << event.kind)
         return 0;
     if (event.kind == KEY_DOWN && event.code == 0x06) {
@@ -1095,7 +1098,8 @@ static void receive_ends(void)
      * is answered. */
     open_link();
     send_event((Event){PING, 0, 0, 0});
-    fast_clock = 1;
+    send_event((Event){MOVE, 0, 1, 1});
+    then_silence = 1;
     assert(receive_stream(inject, NULL) == 1);
     fast_clock = 0;
     heard("Input session ended: timeout, peer silent.\n");
@@ -1105,10 +1109,24 @@ static void receive_ends(void)
     assert(open_record(&server_side, frame, record) && decode(&e, frame) && e.kind == PING);
     close_link();
 
+    /* So do five from the start: the server may vanish before its first PING. */
+    open_link();
+    fast_clock = 1;
+#ifndef _WIN32
+    alarm(20);  /* a client that waits without a deadline would hang here */
+#endif
+    assert(receive_stream(inject, NULL) == 1);
+#ifndef _WIN32
+    alarm(0);
+#endif
+    fast_clock = 0;
+    heard("Input session ended: timeout, peer silent.\n");
+    close_link();
+
     /* A held key that cannot be let go in a silence ends it at once. */
     open_link();
     send_event((Event){KEY_DOWN, 4, 0, 0});
-    fast_clock = 1;
+    then_silence = 1;
     fail_kinds = 1 << KEY_UP;
     assert(receive_stream(inject, NULL) == 1);
     fast_clock = fail_kinds = 0;
