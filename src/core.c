@@ -483,7 +483,8 @@ static int keygen(const char *path)
 
 /* ---- server: many clients placed on a grid around this screen ---- */
 
-enum { PENDING_MAX = 32, HANDSHAKE_MS = 2000, HANDSHAKE_GRACE_MS = 500, BUSY_TICK_MS = 10, IDLE_TICK_MS = 100, ALL_BEAT_MS = 2000 };
+enum { PENDING_MAX = 32, HANDSHAKE_MS = 2000, HANDSHAKE_GRACE_MS = 500, BUSY_TICK_MS = 10, IDLE_TICK_MS = 100, ALL_BEAT_MS = 2000,
+       LEFT_MS = 10000 };
 enum { KEYS, TAG, GREETING, RUNNING };  /* client states */
 
 typedef struct {
@@ -504,6 +505,7 @@ static struct {
     uint8_t psk[KEY_SIZE];
     int listener, count, active, last;  /* active/last: client index, -1 = this screen */
     int left;                           /* the client the pointer last left, -1 = none */
+    uint64_t left_at;
     unsigned local_buttons;             /* held on this screen: a drag here stays here */
     unsigned mods;                      /* HID modifiers 0xE0-0xE7 held on the keyboard */
     Client client[SCREENS];
@@ -698,8 +700,10 @@ static void enter(int target, int32_t x, int32_t y)
             server.clip_known = 1;
         }
     }
-    if (server.active >= 0)
+    if (server.active >= 0) {
         server.left = server.active;
+        server.left_at = plat_now_ms();
+    }
     server.active = target;
     server.local_buttons = 0;  /* a release the backend missed must not pin the pointer */
     server.x = x;
@@ -898,6 +902,14 @@ static void greet(int i, Event event)
         fprintf(stderr, "client %s connected %ldx%ld, not placed\n", c->name, (long)c->width, (long)c->height);
 }
 
+/* Only the screen the user copied on may set the clipboard: the one the pointer is on, or just
+ * left. That one hears of it only behind a queued text, up to 7 s on a slow link, and its own
+ * text is given 4 KB/s; without an end it could overwrite what is copied here at any time. */
+static int may_copy(int i, uint32_t size, uint64_t now)
+{
+    return i == server.active || (i == server.left && now - server.left_at <= LEFT_MS + size / 4);
+}
+
 /* Returns 1 when the client still has unread records (read again soon). */
 static int client_input(int i, uint64_t now)
 {
@@ -943,13 +955,13 @@ static int client_input(int i, uint64_t now)
             else if (event.kind == HELLO)
                 resize(i, event);
             else if (event.kind == CLIP) {
-                /* Only the screen the user copied on may set the clipboard: the one the
-                 * pointer is on or just left. Others are ignored, not dropped (races). */
-                if (i == server.active || i == server.left) {
+                if (may_copy(i, 0, now)) {  /* others are ignored, not dropped (races) */
                     server.in_from = i;
                     server.in_size = (uint32_t)event.x;
                     server.in_used = 0;
                 }
+            } else if (event.kind == CLIP_DATA && server.in_from == i && !may_copy(i, server.in_size, now)) {
+                server.in_from = -1;
             } else if (event.kind == CLIP_DATA && server.in_from == i) {
                 uint32_t left = server.in_size - server.in_used;
                 unpack(server.incoming + server.in_used, left, event);

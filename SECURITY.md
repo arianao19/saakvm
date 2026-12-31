@@ -25,7 +25,11 @@ Please do not open a public issue for a security problem. Expect a first answer 
 - Anyone with the key file can act as a server and type on every client. Keep it as you would
   keep an SSH private key.
 - The traffic's timing and volume are visible on the network.
-- A client accepts all input from its server.
+- A client accepts all input, and text for its clipboard, from its server.
+- The clipboard is shared: the text copied last goes to each client the pointer enters. A client
+  can replace the server's clipboard while the pointer is on it and for 10 seconds after, or
+  until a text begun by then is through, at 4 KB/s or faster. Any client that connects with the
+  key and takes a name from the layout gets that place.
 - `saakvm send`, `receive` and `trace` move bare frames over a pipe with no encryption. Use
   them only through a channel that protects itself, such as SSH.
 

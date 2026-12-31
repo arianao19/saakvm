@@ -43,6 +43,8 @@ the configuration file may change between minor versions; such changes are liste
   until a restart: the pointer crossed in the middle of a grown screen and could not leave a
   shrunken one. Both sides now look every 2 seconds. A server of 0.1.0 drops a newer client that
   reports a new size once, and the client connects again with it.
+- The client that the pointer had left last could replace the server's clipboard at any later
+  time. It now has 10 seconds, enough for a text copied there to follow the pointer.
 - A client whose server vanished within 2 seconds of the connection, before its first PING, never
   noticed and never reconnected. It now gives up after 5 seconds, as at any later time.
 - A client sending a long clipboard to a server that had gone away hung until TCP gave up, and

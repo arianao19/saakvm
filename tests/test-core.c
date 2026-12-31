@@ -864,6 +864,56 @@ static void screens_change(Peer *a)
     heard("client a is now 800x600\nserver is now 1024x768\n");
 }
 
+/* Moves the clock to ms after the pointer left a, which is not silent meanwhile. */
+static void since_left(Peer *a, uint64_t ms)
+{
+    uint64_t now;
+    do {
+        peer_send(a, (Event){PING, 0, 0, 0});
+        pause_ms(20);
+        tick();
+        now = plat_now_ms();
+        uint64_t left = server.left_at + ms - now;
+        skew += left < 1000 ? left : 1000;
+    } while (plat_now_ms() - server.left_at < ms);
+}
+
+/* Sends five bytes, the head and the text at their times; taken or not. */
+static int text_at(Peer *a, const char *five, uint64_t head, uint64_t text)
+{
+    since_left(a, head);
+    peer_send(a, (Event){CLIP, 0, 5, 0});
+    pause_ms(20);
+    tick();
+    since_left(a, text);
+    peer_send(a, (Event){CLIP_DATA, 0, five[0] << 24 | five[1] << 16 | five[2] << 8 | five[3], five[4] << 24});
+    pause_ms(20);
+    tick();
+    return !memcmp(clipboard, five, 5);
+}
+
+/* Returns to a and leaves it again, for a new time to count from. */
+static void visit(Peer *a)
+{
+    assert(event(KEY_DOWN, 0x41, 0, 0) == SWALLOW_ACTIVE && event(KEY_UP, 0x41, 0, 0) == SWALLOW_ACTIVE);
+    peer_expect(a, ABS, 0, 400, 300);
+    assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW && event(KEY_UP, 0x41, 0, 0) == CAPTURE_SWALLOW);
+    peer_expect(a, RESET, 0, 0, 0);
+    heard("pointer on a\npointer on server\n");
+}
+
+/* A client the pointer has left may still send what was copied there: for 10 s, and a text begun
+ * by then for a second more per 4 KB, here 1 ms. */
+static void clips_late(Peer *a)
+{
+    assert(text_at(a, "begun", 9999, 10000) && text_at(a, "limit", 10000, 10001));
+    assert(!text_at(a, "tardy", 10001, 10001) && server.in_from == -1);
+    visit(a);
+    assert(!text_at(a, "drawn", 10000, 10002) && server.in_from == -1);
+    visit(a);
+    assert(text_at(a, "hello", 0, 0));
+}
+
 /* Server 1024x768 with "a" at 1,0 and "b" at -1,0; peers stand in for the clients. The
  * clock stands still, so only skew lets a timeout pass, however slow the machine. */
 static void peers_script(void)
@@ -948,6 +998,8 @@ static void peers_script(void)
     peer_expect(&a3, RESET, 0, 0, 0);
     assert(clipboard_size == 5 && !memcmp(clipboard, "hello", 5));
     heard("client a connected 800x600 at 1,0\npointer on a\npointer on server\n");
+
+    clips_late(&a3);
 
     /* A button held here keeps the pointer here. */
     assert(event(BUTTON_DOWN, 0, 0, 0) == 0 && event(MOVE, 0, 5000, 0) == 0 && server.active == -1);
