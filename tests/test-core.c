@@ -297,6 +297,7 @@ static void script(void)
     expect("12 0 400 300");
     assert(event(KEY_UP, 0x41, 0, 0) == SWALLOW_ACTIVE);
     assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW);
+    expect("12 0 799 300");
     expect("9 0 0 0");
     assert(server.active == -1 && warp_x == 512 && warp_y == 384);
     assert(event(KEY_UP, 0x41, 0, 0) == CAPTURE_SWALLOW);
@@ -332,20 +333,39 @@ static void script(void)
     quiet(40);
     assert(!clipboard_from_right());
     assert(event(MOVE, 0, -200, 10) == 0);
+    expect("12 0 799 300");
     expect("9 0 0 0");
     assert(server.active == -1 && warp_x == 1023 && warp_y == 460);  /* 360 * 768 / 600 */
     tick_until(clipboard_from_right);
 
-    /* At the right edge: a vertical move stays here, a one-pixel move goes over and back. */
+    /* At the right edge: a vertical move stays here, and so does a hand that is not quite still,
+     * here and there; a push goes over and back. */
+    for (int i = 0; i < 20; ++i)
+        assert(event(MOVE, 0, i % 2 ? -3 : EDGE_PUSH - 1, 0) == 0);
+    assert(server.active == -1 && server.x < 1023 && event(MOVE, 0, EDGE_PUSH - 1, 0) == 0);
     assert(event(MOVE, 0, 0, 5) == 0 && server.active == -1 && server.y == 465);
-    assert(event(MOVE, 0, 1, 0) == SWALLOW_ACTIVE);
+    assert(event(MOVE, 0, EDGE_PUSH, 0) == SWALLOW_ACTIVE);
     expect("12 0 0 363");
     assert(event(MOVE, 0, 0, 5) == SWALLOW_ACTIVE);  /* along its left edge: stays there */
     expect("12 0 0 368");
     assert(event(MOVE, 0, 2, 0) == SWALLOW_ACTIVE && event(MOVE, 0, -1, 0) == SWALLOW_ACTIVE);
     expect("12 0 2 368");
     expect("12 0 1 368");
-    assert(event(MOVE, 0, -2, 0) == 0);
+    for (int i = 0; i < 10; ++i) {
+        assert(event(MOVE, 0, 1 - EDGE_PUSH, 0) == SWALLOW_ACTIVE && event(MOVE, 0, 3, 0) == SWALLOW_ACTIVE);
+        expect("12 0 0 368");
+        expect("12 0 3 368");
+    }
+    /* Little by little is a push as well. */
+    assert(event(MOVE, 0, -3, 0) == SWALLOW_ACTIVE);
+    expect("12 0 0 368");
+    for (int i = 3; i < EDGE_PUSH - 1; ++i) {
+        assert(event(MOVE, 0, -1, 0) == SWALLOW_ACTIVE && event(MOVE, 0, 0, i % 2 ? 1 : -1) == SWALLOW_ACTIVE);
+        expect(i % 2 ? "12 0 0 368" : "12 0 0 369");
+        expect(i % 2 ? "12 0 0 369" : "12 0 0 368");
+    }
+    assert(event(MOVE, 0, -1, 0) == 0);
+    expect("12 0 799 300");
     expect("9 0 0 0");
     assert(server.active == -1 && warp_x == 1023 && warp_y == 471);  /* 368 * 768 / 600 */
 
@@ -361,7 +381,7 @@ static void script(void)
     assert(event(BUTTON_DOWN, 0, 0, 0) == SWALLOW_ACTIVE);
     expect("6 0 0 0");
     assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW);
-    expect("7 0 0 0");
+    expect("7 0 0 0");  /* not aside first: what is dragged there would go along */
     expect("9 0 0 0");
     assert(server.active == -1 && warp_x == 512 && warp_y == 384);
     assert(event(KEY_UP, 0x41, 0, 0) == CAPTURE_SWALLOW);
@@ -379,6 +399,7 @@ static void script(void)
     expect("2 225 0 0");
     expect("2 231 0 0");
     assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW);
+    expect("12 0 799 300");
     expect("3 224 0 0");
     expect("3 225 0 0");
     expect("3 231 0 0");
@@ -395,6 +416,7 @@ static void script(void)
     assert(event(KEY_UP, 0x04, 0, 0) == SWALLOW_ACTIVE);
     expect("3 4 0 0");
     assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW);
+    expect("12 0 799 300");
     expect("9 0 0 0");
     assert(event(KEY_UP, 0x41, 0, 0) == CAPTURE_SWALLOW);
 
@@ -643,6 +665,13 @@ static void peer_expect(Peer *p, int kind, int code, int x, int y)
                 (unsigned)e.code, (long)e.x, (long)e.y, kind, code, x, y);
         assert(0);
     }
+}
+
+/* The pointer left this client, w pixels wide and h high, and waits out of the way there. */
+static void peer_left(Peer *p, int w, int h)
+{
+    peer_expect(p, ABS, 0, w - 1, h / 2);
+    peer_expect(p, RESET, 0, 0, 0);
 }
 
 /* The handshake as a client does it, one step per server tick. */
@@ -963,7 +992,7 @@ static void screens_change(Peer *a)
     assert(event(MOVE, 0, 1000, 0) == 0 && server.active < 0);  /* over the old edge, not the new */
     look(a, 600);
     heard("server is now 600x768\n");
-    assert(event(MOVE, 0, 1, 0) == SWALLOW_ACTIVE && server.active == a->slot);
+    assert(event(MOVE, 0, 1, 0) == SWALLOW_ACTIVE && server.active == a->slot);  /* not from there: no push needed */
     heard("pointer on a\n");
     peer_expect(a, ABS, 0, 0, 300);
     screen_mode = 1;  /* a screen that cannot be read just now keeps its size */
@@ -994,7 +1023,7 @@ static void screens_change(Peer *a)
     assert(event(MOVE, 0, -400, 0) == 0 && server.active < 0);
     heard("pointer on server\n");
     assert(warp_x == 599);
-    peer_expect(a, RESET, 0, 0, 0);
+    peer_left(a, 400, 200);
     peer_send(a, (Event){HELLO, 1, 800, 600});
     look(a, 0);
     heard("client a is now 800x600\nserver is now 1024x768\n");
@@ -1034,7 +1063,7 @@ static void visit(Peer *a)
     assert(event(KEY_DOWN, 0x41, 0, 0) == SWALLOW_ACTIVE && event(KEY_UP, 0x41, 0, 0) == SWALLOW_ACTIVE);
     peer_expect(a, ABS, 0, 400, 300);
     assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW && event(KEY_UP, 0x41, 0, 0) == CAPTURE_SWALLOW);
-    peer_expect(a, RESET, 0, 0, 0);
+    peer_left(a, 800, 600);
     heard("pointer on a\npointer on server\n");
 }
 
@@ -1080,7 +1109,7 @@ static void peers_script(void)
     assert(event(KEY_DOWN, 0x41, 0, 0) == SWALLOW_ACTIVE && event(KEY_UP, 0x41, 0, 0) == SWALLOW_ACTIVE);
     peer_expect(&a, ABS, 0, 400, 300);
     assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW && event(KEY_UP, 0x41, 0, 0) == CAPTURE_SWALLOW);
-    peer_expect(&a, RESET, 0, 0, 0);
+    peer_left(&a, 800, 600);
     Peer a2 = peer_join("a", 800, 600, 0);
     heard("pointer on a\npointer on server\nclient a left (replaced by a new connection)\n"
           "client a connected 800x600 at 1,0\n");
@@ -1103,7 +1132,7 @@ static void peers_script(void)
     assert(event(0, 0, 0, 0) == SWALLOW_ACTIVE);
     peer_expect(&a2, ABS, 0, 400, 300);
     assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW && event(KEY_UP, 0x41, 0, 0) == CAPTURE_SWALLOW);
-    peer_expect(&a2, RESET, 0, 0, 0);
+    peer_left(&a2, 800, 600);
     heard("pointer on a\npointer on server\n");
 
     /* Either screen changes size, with the pointer over there and a key held: crossings go by the
@@ -1140,7 +1169,7 @@ static void peers_script(void)
     }
     assert(server.clip_size == 5 && clipboard_size == 0);
     assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW && event(KEY_UP, 0x41, 0, 0) == CAPTURE_SWALLOW);
-    peer_expect(&a3, RESET, 0, 0, 0);
+    peer_left(&a3, 800, 600);
     assert(clipboard_size == 5 && !memcmp(clipboard, "hello", 5));
     heard("client a connected 800x600 at 1,0\npointer on a\npointer on server\n");
 
@@ -1148,7 +1177,8 @@ static void peers_script(void)
 
     /* A button held here keeps the pointer here. */
     assert(event(BUTTON_DOWN, 0, 0, 0) == 0 && event(MOVE, 0, 5000, 0) == 0 && server.active == -1);
-    assert(event(BUTTON_UP, 0, 0, 0) == 0 && event(MOVE, 0, 1, 0) == SWALLOW_ACTIVE);
+    assert(event(BUTTON_UP, 0, 0, 0) == 0 && event(MOVE, 0, EDGE_PUSH - 1, 0) == 0);  /* letting go is not leaving */
+    assert(event(MOVE, 0, 1, 0) == SWALLOW_ACTIVE);
     peer_expect(&a3, ABS, 0, 0, 300);  /* the text is there already: nothing else */
 
     /* A record that cannot be sealed, then a send to a peer that reset: dropped either way. */
@@ -1202,7 +1232,7 @@ static void peers_script(void)
     heard("client a connected 800x600 at 1,0\npointer on server\npointer on a\npointer on server\n"
           "client a left (clipboard queue full)\npointer on server\n");
     net_close(slow.fd);  /* its kernel holds more than it would read soon */
-    peer_expect(&b2, RESET, 0, 0, 0);
+    peer_left(&b2, 1280, 1024);
 
     /* Input behind a queued text waits with it, up to the queue's end; then the client goes. */
     slow = peer_join_slow();
@@ -2106,6 +2136,7 @@ static void lossy_script(void)
     lossy.bytes_per_ms = 128;
     lossy.stall_odds = 5000;
     assert(event(KEY_DOWN, 0x41, 0, 0) == CAPTURE_SWALLOW);
+    lossy_expect("12 0 799 300", 20000);  /* after a copy from there, if there is one */
     lossy_expect("9 0 0 0", 3000);
     assert(event(KEY_UP, 0x41, 0, 0) == CAPTURE_SWALLOW);
     fill_text(11);
@@ -2119,6 +2150,7 @@ static void lossy_script(void)
     assert(event(KEY_UP, 0x07, 0, 0) == SWALLOW_ACTIVE);
     lossy_expect("3 7 0 0", 3000);
     assert(event(MOVE, 0, -2000, 0) == 0);
+    lossy_expect("12 0 799 300", 20000);  /* after a copy from there, if there is one */
     lossy_expect("9 0 0 0", 3000);
     assert(lossy_wait(big_text_back, 20000));
     lossy.bytes_per_ms = 1000;

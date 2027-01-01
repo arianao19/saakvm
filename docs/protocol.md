@@ -80,7 +80,8 @@ frames that spell the name. The server matches the name to its layout and from t
   client answers each PING, and while frames arrive also sends one a second of its own, so a
   long clipboard on a slow link, which holds the server's PINGs back, is not taken for silence;
 - sends ABS when the pointer enters the client, then input frames while it stays there;
-- sends RESET when the pointer leaves, and the client releases what the server held there;
+- sends RESET when the pointer leaves, and the client releases what the server held there; before
+  it, unless a button is held, ABS with a place at the right edge, out of the way;
 - sends CLIP and CLIP_DATA with the server's clipboard when the pointer enters, if it changed.
 
 Within about 2 seconds of its screen changing size, the client sends HELLO again with the new

@@ -32,6 +32,9 @@ typedef struct {
     unsigned edges;       /* server: EDGE_* sides with a neighbour, for pointer barriers */
 } Capture;
 enum { EDGE_LEFT = 1, EDGE_RIGHT = 2, EDGE_TOP = 4, EDGE_BOTTOM = 8 };
+/* Pixels to push on at an edge that the pointer just came over, before it goes back: a hand
+ * that is not quite still there would else throw it back and forth. */
+enum { EDGE_PUSH = 10 };
 int plat_capture(const Capture *capture);
 
 /* Server/client layout. Capture also reports MOVE (deltas) while not ACTIVE.

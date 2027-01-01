@@ -70,12 +70,15 @@ int plat_screen(int32_t *width, int32_t *height)
     return *width > 0 && *height > 0;
 }
 
+static CGPoint home;  /* where the cursor was before it was parked */
+static int parked;    /* and it has to go back there */
+
 int plat_pointer(int32_t *x, int32_t *y)
 {
     CGEventRef now = CGEventCreate(NULL);
     if (!now)
         return 0;
-    CGPoint point = CGEventGetLocation(now);
+    CGPoint point = parked ? home : CGEventGetLocation(now);  /* a client may have gone since */
     CFRelease(now);
     CGRect all = desktop();
     *x = (int32_t)(point.x - CGRectGetMinX(all));
@@ -83,10 +86,23 @@ int plat_pointer(int32_t *x, int32_t *y)
     return 1;
 }
 
+/* The first move after a warp has the way from before it in its delta: see moved. */
+static CGPoint warped;
+static int warping;
+
+static void warp(CGPoint to)
+{
+    if (CGWarpMouseCursorPosition(to) == kCGErrorSuccess) {
+        warped = to;
+        warping = 1;
+    }
+}
+
 void plat_warp(int32_t x, int32_t y)
 {
     CGRect all = desktop();
-    CGWarpMouseCursorPosition(CGPointMake(CGRectGetMinX(all) + x, CGRectGetMinY(all) + y));
+    parked = 0;
+    warp(CGPointMake(CGRectGetMinX(all) + x, CGRectGetMinY(all) + y));
 }
 
 /* ---- clipboard ---- */
@@ -161,11 +177,43 @@ typedef struct {
     uint8_t local[256 + 32];  /* key codes, then buttons, whose press the local OS saw: it must get the release too */
 } Tap;
 
-/* While input belongs to a peer the cursor stays put; deltas keep arriving. */
+/* To the edge of the rightmost display, where an arrow shows one pixel: a program without
+ * windows cannot hide the cursor. */
+static void park(void)
+{
+    CGDirectDisplayID ids[32];
+    uint32_t count = 0;
+    CGRect last = CGDisplayBounds(CGMainDisplayID());
+    if (CGGetActiveDisplayList(32, ids, &count) == kCGErrorSuccess)
+        for (uint32_t i = 0; i < count; ++i)
+            if (CGRectGetMaxX(CGDisplayBounds(ids[i])) > CGRectGetMaxX(last))
+                last = CGDisplayBounds(ids[i]);
+    CGEventRef now = CGEventCreate(NULL);
+    if (!now)
+        return;
+    home = CGEventGetLocation(now);
+    CFRelease(now);
+    parked = 1;
+    warp(CGPointMake(CGRectGetMaxX(last) - 1, CGRectGetMidY(last)));
+}
+
+/* While input belongs to a peer the cursor stays put, out of the way; deltas keep arriving. */
 static void freeze(Tap *tap, int on)
 {
-    if (tap->frozen != on && CGAssociateMouseAndMouseCursorPosition(on ? false : true) == kCGErrorSuccess)
-        tap->frozen = on;
+    if (tap->frozen == on)
+        return;
+    if (CGAssociateMouseAndMouseCursorPosition(on ? false : true) != kCGErrorSuccess)
+        return;
+    tap->frozen = on;
+    int held = 0;  /* a drag here would go along */
+    for (int button = 0; button < 32; ++button)
+        held |= tap->local[256 + button];
+    if (on && !held)
+        park();
+    if (!on && parked)
+        warp(home);
+    if (!on)
+        parked = 0;
 }
 
 static int32_t delta(CGEventRef event, CGEventField field)
@@ -198,13 +246,26 @@ static Event translate_key(CGEventType type, CGEventRef event)
                    ? KEY_REPEAT : KEY_DOWN, hid, 0, 0};
 }
 
+/* A move that was on its way before the warp still has a true delta, and it is the shorter one. */
+static Event moved(CGEventRef event)
+{
+    Event move = {MOVE, 0, delta(event, kCGMouseEventDeltaX), delta(event, kCGMouseEventDeltaY)};
+    CGPoint at = CGEventGetLocation(event);
+    double x = at.x - warped.x, y = at.y - warped.y;
+    if (warping && fabs(x) + fabs(y) <= fabs((double)move.x) + fabs((double)move.y)) {
+        move.x = (int32_t)x;
+        move.y = (int32_t)y;
+        warping = 0;
+    }
+    return move;
+}
+
 static Event translate_mouse(CGEventType type, CGEventRef event)
 {
     switch (type) {
         case kCGEventMouseMoved: case kCGEventLeftMouseDragged:
         case kCGEventRightMouseDragged: case kCGEventOtherMouseDragged:
-            return (Event){MOVE, 0, delta(event, kCGMouseEventDeltaX),
-                                    delta(event, kCGMouseEventDeltaY)};
+            return moved(event);
         case kCGEventScrollWheel:
             return (Event){SCROLL, 0, delta(event, kCGScrollWheelEventDeltaAxis2),
                                       delta(event, kCGScrollWheelEventDeltaAxis1)};
@@ -243,7 +304,12 @@ static CGEventRef on_tap(CGEventTapProxy proxy, CGEventType type, CGEventRef eve
     int caps = type == kCGEventFlagsChanged && translated.code == 0x39;
     if (caps && !(verdict & CAPTURE_STOP))
         verdict = tap->capture->event((Event){KEY_UP, 0x39, 0, 0});
+    int was = tap->frozen;
     freeze(tap, (verdict & CAPTURE_ACTIVE) != 0);
+    if (was && !tap->frozen && translated.kind == MOVE)
+        verdict |= CAPTURE_SWALLOW;  /* back here the cursor was placed; this move has where it would be without us */
+    else if (was && !tap->frozen && warping)
+        CGEventSetLocation(event, warped);  /* a click goes there too, not to the place aside */
     if (verdict & CAPTURE_STOP) {
         CGEventTapEnable(tap->tap, false);
         CFRunLoopStop(CFRunLoopGetCurrent());
@@ -306,6 +372,12 @@ int plat_capture(const Capture *capture)
 #endif
         fputs("Cannot create Quartz event tap. Check input permissions and GUI session.\n", stderr);
         return 1;
+    }
+    /* Else the mouse is dead for a quarter of a second after each warp. */
+    CGEventSourceRef session = CGEventSourceCreate(kCGEventSourceStateCombinedSessionState);
+    if (session) {
+        CGEventSourceSetLocalEventsSuppressionInterval(session, 0);
+        CFRelease(session);
     }
     CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(NULL, tap.tap, 0);
     CFRunLoopTimerContext context = {0, &tap, NULL, NULL, NULL};
