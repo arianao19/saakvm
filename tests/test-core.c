@@ -149,7 +149,7 @@ void plat_inject_close(void *context)
 
 int plat_screen(int32_t *width, int32_t *height)
 {
-    *width = screen_mode == 2 ? SCREEN_MAX + 1 : wide ? wide : is_client ? 800 : 1024;
+    *width = screen_mode ? SCREEN_MAX + 1 : wide ? wide : is_client ? 800 : 1024;
     *height = is_client ? 600 : 768;
     return screen_mode != 1;
 }
@@ -739,7 +739,8 @@ static int from_here(void)
 }
 
 /* One more peer from here, when n of those in the places are from elsewhere and all have been
- * there for age ms, or 1 ms more if they are fewer. It waits BURST_MS whatever their age, then
+ * there for age ms, or 1 ms more if they are fewer. Without any from elsewhere only the last
+ * one is that old, the others 1 ms less. It waits BURST_MS whatever their age, then
  * this becomes of it. It stays connected as *kept. */
 static int newcomer(int n, uint64_t age, int *kept)
 {
@@ -755,7 +756,8 @@ static int newcomer(int n, uint64_t age, int *kept)
         assert(result == WAITS);
         skew += step[s];
         for (int i = 0; i < server.count; ++i)
-            server.client[i].since = plat_now_ms() - age - (n > here && !server.client[i].from[0]);
+            server.client[i].since = plat_now_ms() - age - (n > here && !server.client[i].from[0]) +
+                                     (!n && i + 1 < server.count);
         for (int i = 0; i < (s < 2 ? 20 : 1500) && result == WAITS; ++i) {
             tick();
             pause_ms(1);
@@ -783,7 +785,7 @@ static void handshake_flood(void)
         uint64_t age;
         int result;
     } then[] = {
-        {0, 1, REFUSED},
+        {0, 2, REFUSED},
         {PENDING_MAX, 1, ADMITTED},
         {PENDING_MAX / 2 + 1, 1, ADMITTED},  /* 17 against 15 and this one */
         {PENDING_MAX / 2, 1, REFUSED},
