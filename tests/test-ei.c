@@ -219,7 +219,7 @@ static int away, drops;
 
 static int event(Event e)
 {
-    if (e.kind == MOVE && e.x > 0)
+    if (e.kind == MOVE && e.x >= EDGE_PUSH)
         away = 1;
     else if (drops || (e.kind == KEY_DOWN && e.code == 0x41))
         away = !away && !drops;

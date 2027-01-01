@@ -513,6 +513,8 @@ static struct {
     unsigned mods;                      /* HID modifiers 0xE0-0xE7 held on the keyboard */
     Client client[SCREENS];
     int32_t x, y, width, height;        /* pointer on the active screen; local desktop */
+    int guarded;                        /* an edge needs a push: it came over one, or a drag goes on */
+    int32_t push_x, push_y;             /* how far it was pushed on at an edge, up to EDGE_PUSH */
     Held held;                          /* input held on the active client */
     /* Clipboard: the current text, this computer's text when the pointer arrived here,
      * one incoming transfer, and one outgoing queue (big texts must not block input). */
@@ -688,11 +690,22 @@ static int screen_at(int gx, int gy)
     return -1;
 }
 
+static int dragging(void)
+{
+    return server.held.buttons[0] | server.held.buttons[1] | server.held.buttons[2] || server.local_buttons;
+}
+
 /* Hands the pointer to target (-1 = this screen) at x,y on it. */
 static void enter(int target, int32_t x, int32_t y)
 {
-    if (server.active >= 0 && send_to(server.active, (Event){RESET, 0, 0, 0}))
-        memset(&server.held, 0, sizeof server.held);
+    if (server.active >= 0) {
+        /* Out of the way, or two pointers look alike in use. At the right edge an arrow shows
+         * one pixel; not in a corner, where the OS may act on it. A drag there would go along. */
+        int i = server.active;
+        Event aside = {ABS, 0, server.client[i].width - 1, server.client[i].height / 2};
+        if ((dragging() || send_to(i, aside)) && send_to(i, (Event){RESET, 0, 0, 0}))
+            memset(&server.held, 0, sizeof server.held);
+    }
     if (server.active < 0 && target >= 0) {
         /* Text copied here while the pointer was here becomes the current clipboard. */
         long n = plat_clip_get(NULL, (char *)server.scratch, CLIP_MAX);
@@ -712,6 +725,7 @@ static void enter(int target, int32_t x, int32_t y)
     server.local_buttons = 0;  /* a release the backend missed must not pin the pointer */
     server.x = x;
     server.y = y;
+    server.guarded = 1;
     if (target < 0) {
         server.mods = 0;  /* X11 cannot see local keys: a release here would go unseen */
         plat_warp(x, y);
@@ -739,11 +753,9 @@ static int32_t clamp(int32_t value, int32_t low, int32_t high)
     return value < low ? low : value > high ? high : value;
 }
 
-/* Crossing an edge needs a neighbour there and no button held (drags stay put). */
+/* Crossing an edge needs a neighbour there. */
 static int cross(int dx, int dy)
 {
-    if (server.held.buttons[0] | server.held.buttons[1] | server.held.buttons[2] || server.local_buttons)
-        return 0;
     int gx = 0, gy = 0;
     int32_t w = server.width, h = server.height;
     if (server.active >= 0) {
@@ -765,8 +777,26 @@ static int cross(int dx, int dy)
     return 1;
 }
 
+/* A move by "by" that ends at edge -1, 1 or none (0): the direction to cross in, or 0. Moves
+ * along the edge are part of a push. */
+static int pushed(int32_t *push, int edge, int32_t by)
+{
+    if (*push * edge <= 0)
+        *push = 0;
+    if (edge)
+        *push = clamp(*push + by, -EDGE_PUSH, EDGE_PUSH);
+    return (edge < 0 ? by < 0 : by > 0) && *push * edge >= (server.guarded ? EDGE_PUSH : 1) ? edge : 0;
+}
+
+static int near_edge(int32_t at, int32_t size)
+{
+    return at < EDGE_PUSH || at >= size - EDGE_PUSH;
+}
+
 static void server_move(Event event)
 {
+    int from_edge = near_edge(server.x, server.active < 0 ? server.width : server.client[server.active].width)
+                 || near_edge(server.y, server.active < 0 ? server.height : server.client[server.active].height);
     int32_t w = server.width, h = server.height;
     if (server.active < 0) {
         /* Backends that cannot read the pointer integrate deltas; clamping resyncs at edges. */
@@ -780,8 +810,12 @@ static void server_move(Event event)
         server.x += event.x;
         server.y += event.y;
     }
-    int dx = server.x <= 0 && event.x < 0 ? -1 : server.x >= w - 1 && event.x > 0 ? 1 : 0;
-    int dy = server.y <= 0 && event.y < 0 ? -1 : server.y >= h - 1 && event.y > 0 ? 1 : 0;
+    /* A drag stays on its screen, and letting go at an edge is not leaving. */
+    int drag = dragging();
+    if (drag || !from_edge)
+        server.guarded = drag;
+    int dx = pushed(&server.push_x, drag ? 0 : server.x <= 0 ? -1 : server.x >= w - 1, event.x);
+    int dy = pushed(&server.push_y, drag ? 0 : server.y <= 0 ? -1 : server.y >= h - 1, event.y);
     if ((dx && cross(dx, 0)) || (dy && cross(0, dy)))
         return;
     if (server.active >= 0) {

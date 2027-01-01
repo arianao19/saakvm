@@ -444,10 +444,10 @@ int plat_capture(const Capture *capture)
             dx = px - last_x;
             dy = py - last_y;
             /* X stops the pointer at the screen edge; the raw motion says it is still pushed. */
-            if (!dx && !dy) {
+            if (!dx)
                 dx = px >= g.width - 1 && push_x > 0 ? 1 : px <= 0 && push_x < 0 ? -1 : 0;
+            if (!dy)
                 dy = py >= g.height - 1 && push_y > 0 ? 1 : py <= 0 && push_y < 0 ? -1 : 0;
-            }
             push_x = push_y = 0;
             if (mask & (Button1Mask | Button2Mask | Button3Mask)) {
                 last_x = px;  /* a drag on this screen never crosses; X sends no button events to us here */

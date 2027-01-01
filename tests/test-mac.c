@@ -2,18 +2,23 @@
  * clipboard on a pasteboard nobody else reads. */
 #undef NDEBUG
 #include <ApplicationServices/ApplicationServices.h>
-#define CGAssociateMouseAndMouseCursorPosition(on) ((void)(on), kCGErrorSuccess)  /* the real one holds the cursor */
+#define CGAssociateMouseAndMouseCursorPosition(on) ((void)(on), refused)  /* the real one holds the cursor */
+static CGError refused;
+#define CGWarpMouseCursorPosition(at) (warps++, put = (at), kCGErrorSuccess)     /* and would move it */
+static int warps;
+static CGPoint put;
 #include "../src/mac.c"
 
 #include <assert.h>
 #include <string.h>
 
 static int active;  /* a peer has the input */
+static Event last;  /* what the core was told */
 
 /* As the core does: a peer gets everything, also what has no code of ours. */
 static int verdict(Event event)
 {
-    (void)event;
+    last = event;
     return active ? CAPTURE_SWALLOW | CAPTURE_ACTIVE : 0;
 }
 
@@ -52,6 +57,20 @@ static int button(int number, int down)
     return passes(type, CGEventCreateMouseEvent(NULL, type, CGPointMake(0, 0), (CGMouseButton)number));
 }
 
+static int move_to(double x, int dx)
+{
+    CGEventRef event = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, CGPointMake(x, put.y), 0);
+    assert(event);
+    CGEventSetIntegerValueField(event, kCGMouseEventDeltaX, dx);
+    CGEventSetIntegerValueField(event, kCGMouseEventDeltaY, 0);
+    return passes(kCGEventMouseMoved, event);
+}
+
+static int move(void)
+{
+    return move_to(700, 1);
+}
+
 /* On a pasteboard of its own: the user's is not touched. */
 static void clipboard(void)
 {
@@ -85,6 +104,43 @@ int main(void)
     tap.capture = &capture;
     tap.timer = CFRunLoopTimerCreate(NULL, CFAbsoluteTimeGetCurrent() + 3600, 3600, 0, 0, ignore, NULL);
     assert(tap.timer);
+
+    CGRect all = desktop();
+    /* The cursor goes out of the way once, and the move that comes back with it stays unseen:
+     * it has the place where the cursor would be by now. */
+    for (int i = 0; i < 3; ++i) {
+        active = 1;
+        assert(!move() && !move() && warps == 2 * i + 1 && tap.frozen);
+        int32_t x, y;
+        home = CGPointMake(CGRectGetMinX(all) + 123, CGRectGetMinY(all) + 45);
+        assert(plat_pointer(&x, &y) && x == 123 && y == 45);  /* a client may drop now: not at the edge */
+        assert(put.x == CGRectGetMaxX(all) - 1 && put.y > CGRectGetMinY(all) + 9 && put.y < CGRectGetMaxY(all) - 9);
+        active = 0;
+        assert(!move() && move() && warps == 2 * i + 2 && !tap.frozen);
+        assert(put.x == home.x && put.y == home.y);  /* nobody else placed it: back where it was */
+    }
+    active = 1;
+    assert(!move() && warps == 7);
+    plat_warp(5, 300);  /* as the core does when it knows where */
+    active = 0;
+    assert(!move() && warps == 8 && put.x == CGRectGetMinX(all) + 5);
+    assert(button(0, 1));  /* the cursor does not go aside in the middle of a drag, nor back */
+    active = 1;
+    assert(!move() && button(0, 0) && warps == 8);
+    active = 0;
+    assert(!move() && warps == 8);
+    refused = kCGErrorFailure;
+    active = 1;
+    assert(!move() && !move() && warps == 8 && !tap.frozen);
+    active = 0;
+    refused = kCGErrorSuccess;
+
+    /* As macOS reports them: one move from before the warp, then the first after it, whose delta
+     * has the whole way, then the next. */
+    plat_warp(0, 300);
+    assert(put.x == CGRectGetMinX(all) && move_to(1200, -7) && last.kind == MOVE && last.x == -7);
+    assert(move_to(put.x + 5, 5 - 2539) && last.x == 5 && last.y == 0);
+    assert(move_to(put.x + 2, -3) && last.x == -3);
 
     /* Nothing pressed on a peer reaches local programs, mapped or not; at home all does. */
     for (active = 0; active <= 1; ++active) {

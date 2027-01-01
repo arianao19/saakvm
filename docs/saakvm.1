@@ -28,6 +28,10 @@
 captures the keyboard and mouse of one computer, the server,
 and moves them to other computers, the clients,
 when the pointer crosses the edge of the server's screen.
+To go back at once it has to be pushed on for a few pixels at that edge,
+except on a server that uses the Wayland portal.
+The pointer of a client that is left waits at the right edge of its screen;
+so does that of a server on macOS.
 Text copied on one machine can be pasted on the machine the pointer moves to.
 Network traffic between server and clients is encrypted and authenticated
 with a key shared by every machine;

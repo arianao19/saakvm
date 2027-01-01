@@ -499,7 +499,8 @@ static void activated(Taken *t, const PortalSignal *s)
     t->dx = t->dy = t->sx = t->sy = 0;
     unsigned edge = s->barrier & 15;
     t->pointer_known = 1;
-    deliver(t, (Event){MOVE, 0, edge == EDGE_LEFT ? -1 : edge == EDGE_RIGHT, edge == EDGE_TOP ? -1 : edge == EDGE_BOTTOM});
+    deliver(t, (Event){MOVE, 0, edge == EDGE_LEFT ? -EDGE_PUSH : edge == EDGE_RIGHT ? EDGE_PUSH : 0,
+                         edge == EDGE_TOP ? -EDGE_PUSH : edge == EDGE_BOTTOM ? EDGE_PUSH : 0});
     t->pointer_known = 0;
 }
 
