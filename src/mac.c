@@ -308,6 +308,8 @@ static CGEventRef on_tap(CGEventTapProxy proxy, CGEventType type, CGEventRef eve
     freeze(tap, (verdict & CAPTURE_ACTIVE) != 0);
     if (was && !tap->frozen && translated.kind == MOVE)
         verdict |= CAPTURE_SWALLOW;  /* back here the cursor was placed; this move has where it would be without us */
+    else if (was && !tap->frozen && warping)
+        CGEventSetLocation(event, warped);  /* a click goes there too, not to the place aside */
     if (verdict & CAPTURE_STOP) {
         CGEventTapEnable(tap->tap, false);
         CFRunLoopStop(CFRunLoopGetCurrent());

@@ -19,8 +19,8 @@ the configuration file may change between minor versions; such changes are liste
 ### Fixed
 
 - The pointer no longer flickers between two screens at their border: to go back over an edge that
-  it just came over it has to be pushed on for 10 pixels (not on a Wayland portal server), and
-  on macOS and Windows so after a drag that ended there.
+  it just came over it has to be pushed on for about 10 pixels (not when it leaves the screen of
+  a Wayland portal server), and on macOS and Windows so after a drag that ended there.
 - The pointer of a client that is left, and that of a macOS server, waits at the right edge of its
   screen, so that the one in use is the one in sight.
 - On a macOS server the pointer came back with a jump and was then dead for a quarter of a second,

@@ -119,6 +119,17 @@ int main(void)
         assert(!move() && move() && warps == 2 * i + 2 && !tap.frozen);
         assert(put.x == home.x && put.y == home.y);  /* nobody else placed it: back where it was */
     }
+    /* A client drops and a click is the first to come: it goes where the cursor is again. */
+    active = 1;
+    assert(!move() && put.x == CGRectGetMaxX(all) - 1);
+    home = CGPointMake(CGRectGetMinX(all) + 123, CGRectGetMinY(all) + 45);
+    active = 0;
+    CGEventRef click = CGEventCreateMouseEvent(NULL, kCGEventLeftMouseDown, put, kCGMouseButtonLeft);
+    assert(click && on_tap(NULL, kCGEventLeftMouseDown, click, &tap) == click);
+    assert(CGEventGetLocation(click).x == home.x && CGEventGetLocation(click).y == home.y);
+    CFRelease(click);
+    assert(button(0, 0));
+    warps = 6;
     active = 1;
     assert(!move() && warps == 7);
     plat_warp(5, 300);  /* as the core does when it knows where */
